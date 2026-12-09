@@ -4501,6 +4501,7 @@ dependencies = [
  "i18n-embed",
  "i18n-embed-fl",
  "image",
+ "libc",
  "log",
  "notify-rust",
  "num_enum",
@@ -4515,6 +4516,7 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-build",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -144,6 +144,9 @@ jobs:
       - run: cargo test --locked -p czkawka_core --lib common::cache::cleaning::tests -- --test-threads=1
       - run: cargo test --locked -p czkawka_core --lib common::directories::tests
       - run: cargo test --locked -p czkawka_core --lib tools::duplicate::tests
+      - name: Check GUI disk-space monitor
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[check-gui]') || contains(github.event.head_commit.message, '[build-exe]')
+        run: cargo test --locked -p krokiet --bin krokiet disk_space_monitor::tests
 
   publish:
     needs: [reserve-release-tag, windows-x64, cache-tests]

@@ -92,6 +92,7 @@ pub(crate) fn connect_scan_button(
             return;
         }
 
+        app.set_scan_generation(app.get_scan_generation().wrapping_add(1));
         let progress_sender = progress_sender.clone();
         let stop_flag = stop_flag.clone();
 

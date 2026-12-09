@@ -80,6 +80,7 @@ mod connect_tab_changed;
 mod connect_translation;
 mod create_calculate_task_size;
 mod disk_usage;
+mod disk_space_monitor;
 mod file_actions;
 mod gpu_info;
 mod help;
@@ -234,6 +235,7 @@ fn main() {
     connect_show_confirmation(&app, Arc::clone(&shared_models));
 
     clear_outdated_video_thumbnails(&app);
+    let _disk_space_timer = disk_space_monitor::start(&app);
 
     // Popups gather their size, after starting/closing popup at least once
     // This is simpler solution, than setting sizes of popups manually for each language

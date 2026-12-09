@@ -57,6 +57,7 @@ export component MainWindow inherits Window {
     callback request_setup_action_popup(PopupRequest); // When opening popup we need to setup data in it, Slint -> Rust
     callback show_action_popup(PopupRequest, string); // After setup, we can show popup - Rust -> Slint - string is choosed folder - to avoid having multiple callbacks, string will be empty for things that do not need it
     callback show_rename_single_file_popup(int, string); // Single-row rename, Rust -> Slint - (row_idx, current_name) prefilled into the popup
+    callback show_low_disk_popup(string);
     callback show_error_popup(string); // Generic error message popup, Rust -> Slint
 
     in-out property <string> kroket_version: "dev";
@@ -69,6 +70,7 @@ export component MainWindow inherits Window {
     in-out property <string> text_summary_text: "";
     in-out property <bool> stop_requested: false;
     in-out property <bool> scanning: false;
+    in-out property <int> scan_generation: 0;
     in-out property <bool> processing: false;
     in-out property <ProgressToSend> progress_datas: {
         current_progress: 15,
@@ -319,6 +321,13 @@ export component MainWindow inherits Window {
         x: 0.0; y: 0.0;
     }
 
+    low_disk_popup_window := PopupError {
+        height: root.height;
+        width: root.width;
+        x: 0.0; y: 0.0;
+        dialog_title: "Low disk space";
+    }
+
     error_popup_window := PopupError {
         height: root.height;
         width: root.width;
@@ -533,6 +542,10 @@ export component MainWindow inherits Window {
 
     show_rename_single_file_popup(idx, current_name) => {
         rename_file_popup_window.show_popup(idx, current_name);
+    }
+
+    show_low_disk_popup(message) => {
+        low_disk_popup_window.show_popup(message);
     }
 
     show_error_popup(message) => {
