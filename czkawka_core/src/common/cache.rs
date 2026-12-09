@@ -1,6 +1,7 @@
 #![allow(clippy::useless_let_if_seq)]
 
 mod cleaning;
+mod overlay;
 #[allow(dead_code, reason = "Legacy index integration begins in A6")]
 mod legacy_index;
 #[allow(dead_code, reason = "Selective lookup contract is integrated in A7")]
@@ -23,7 +24,7 @@ use log::{debug, error};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
-use crate::common::config_cache_path::open_cache_folder;
+use crate::common::config_cache_path::{get_config_cache_path, open_cache_folder};
 use crate::common::tool_data::CommonData;
 use crate::common::traits::ResultEntry;
 use crate::flc;
@@ -278,29 +279,22 @@ where
         return (Default::default(), Default::default(), items_to_check);
     }
 
-    let (messages, loaded_items) = load_cache_from_file_generalized_by_size::<K>(cache_file_name, common_data.get_delete_outdated_cache(), &items_to_check);
-    common_data.get_text_messages_mut().extend_with_another_messages(messages);
-    let loaded_hash_map = loaded_items.unwrap_or_default();
-
-    let mut records_already_cached: BTreeMap<u64, Vec<K>> = Default::default();
-    let mut non_cached_files_to_check: BTreeMap<u64, Vec<K>> = Default::default();
-
+    let mut loaded_hash_map = {
+        let requests: BTreeMap<_, _> = items_to_check.values().flatten().filter_map(|entry| {
+            entry.get_path().to_str().map(|key| (key, (entry.get_size(), entry.get_modified_date())))
+        }).collect();
+        load_overlay::<K, C>(cache_file_name, &requests, common_data)
+    };
+    let mut records_already_cached: BTreeMap<u64, Vec<K>> = BTreeMap::new();
+    let mut non_cached_files_to_check: BTreeMap<u64, Vec<K>> = BTreeMap::new();
     for (size, vec_file_entry) in items_to_check {
-        if let Some(cached_vec_file_entry) = loaded_hash_map.get(&size) {
-            // Borrow records for lookup; clone only entries actually used by this scan.
-            let mut cached_path_entries: IndexMap<&Path, &K> = IndexMap::new();
-            for file_entry in cached_vec_file_entry {
-                cached_path_entries.insert(file_entry.get_path(), file_entry);
+        for file_entry in vec_file_entry {
+            let hit = file_entry.get_path().to_str().and_then(|key| loaded_hash_map.remove(key));
+            if let Some(cached) = hit {
+                records_already_cached.entry(size).or_default().push(cached);
+            } else {
+                non_cached_files_to_check.entry(size).or_default().push(file_entry);
             }
-            for file_entry in vec_file_entry {
-                if let Some(cached_file_entry) = cached_path_entries.swap_remove(file_entry.get_path()) {
-                    records_already_cached.entry(size).or_default().push((*cached_file_entry).clone());
-                } else {
-                    non_cached_files_to_check.entry(size).or_default().push(file_entry);
-                }
-            }
-        } else {
-            non_cached_files_to_check.entry(size).or_default().extend(vec_file_entry);
         }
     }
 
@@ -312,7 +306,7 @@ where
         format_size(records_already_cached.values().map(|v| v.iter().map(|e| e.get_size()).sum::<u64>()).sum::<u64>(), BINARY),
     );
 
-    (loaded_hash_map, records_already_cached, non_cached_files_to_check)
+    (BTreeMap::new(), records_already_cached, non_cached_files_to_check)
 }
 
 pub(crate) fn load_and_split_cache_generalized_by_path<C: CommonData, K>(
@@ -327,22 +321,19 @@ where
         return (Default::default(), Default::default(), items_to_check);
     }
 
-    let loaded_hash_map;
+    let mut records_already_cached = {
+        let requests: BTreeMap<_, _> = items_to_check.iter().map(|(key, entry)| {
+            (key.as_str(), (entry.get_size(), entry.get_modified_date()))
+        }).collect();
+        load_overlay::<K, C>(cache_file_name, &requests, common_data)
+    };
+    let mut non_cached_files_to_check = BTreeMap::new();
+    for (key, entry) in mem::take(&mut items_to_check) {
+        if !records_already_cached.contains_key(&key) {
+            non_cached_files_to_check.insert(key, entry);
+        }
+    }
 
-    let mut records_already_cached: BTreeMap<String, K> = Default::default();
-    let mut non_cached_files_to_check: BTreeMap<String, K> = Default::default();
-
-    let (messages, loaded_items) = load_cache_from_file_generalized_by_path::<K>(cache_file_name, common_data.get_delete_outdated_cache(), &items_to_check);
-    common_data.get_text_messages_mut().extend_with_another_messages(messages);
-    loaded_hash_map = loaded_items.unwrap_or_default();
-
-    debug!("load_cache - Starting to check for differences");
-    extract_loaded_cache(
-        &loaded_hash_map,
-        mem::take(&mut items_to_check),
-        &mut records_already_cached,
-        &mut non_cached_files_to_check,
-    );
     debug!(
         "load_cache - completed diff between loaded and prechecked files, {}({}) - non cached, {}({}) - already cached",
         non_cached_files_to_check.len(),
@@ -350,23 +341,53 @@ where
         records_already_cached.len(),
         format_size(records_already_cached.values().map(|e| e.get_size()).sum::<u64>(), BINARY),
     );
-    (loaded_hash_map, records_already_cached, non_cached_files_to_check)
+    (BTreeMap::new(), records_already_cached, non_cached_files_to_check)
 }
 
-pub(crate) fn save_and_connect_cache_generalized_by_path<C: CommonData, K>(cache_file_name: &str, vec_file_entry: &[K], loaded_hash_map: BTreeMap<String, K>, common_data: &mut C)
+fn load_overlay<T, C: CommonData>(
+    cache_file_name: &str, requests: &BTreeMap<&str, (u64, u64)>, common_data: &mut C,
+) -> BTreeMap<String, T>
 where
-    K: Serialize + ResultEntry + Sized + Send + Sync + Clone,
+    T: serde::de::DeserializeOwned + ResultEntry,
 {
-    if !common_data.get_use_cache() {
-        return;
+    let Some(config) = get_config_cache_path() else { return BTreeMap::new(); };
+    let source = config.cache_folder.join(cache_file_name);
+    match overlay::load::<T>(&source, requests) {
+        Ok((entries, warnings)) => {
+            common_data.get_text_messages_mut().warnings.extend(warnings);
+            common_data.get_text_messages_mut().messages.push(flc!("core_properly_loaded_cache_entries", count = entries.len()));
+            entries
+        }
+        Err(reason) => {
+            common_data.get_text_messages_mut().warnings.push(flc!("core_failed_to_load_data_from_cache", file = source.to_string_lossy(), reason = reason));
+            BTreeMap::new()
+        }
     }
-    let mut all_results = loaded_hash_map;
-    for file_entry in vec_file_entry.iter().cloned() {
-        all_results.insert(file_entry.get_path().to_string_lossy().to_string(), file_entry);
-    }
+}
 
-    let messages = save_cache_to_file_generalized(cache_file_name, &all_results, common_data.get_save_also_as_json(), 0);
-    common_data.get_text_messages_mut().extend_with_another_messages(messages);
+pub(crate) fn save_new_cache_records<'a, K, C>(
+    cache_file_name: &str, entries: impl IntoIterator<Item = &'a K>, minimum_size: u64, common_data: &mut C,
+)
+where
+    K: serde::de::DeserializeOwned + Serialize + ResultEntry + 'a,
+    C: CommonData,
+{
+    let Some(config) = get_config_cache_path() else { return; };
+    let source = config.cache_folder.join(cache_file_name);
+    let json = common_data.get_save_also_as_json();
+    match overlay::save(&source, entries, minimum_size, json) {
+        Ok(count) => common_data.get_text_messages_mut().messages.push(flc!("core_properly_saved_cache_entries", count = count)),
+        Err(reason) => common_data.get_text_messages_mut().warnings.push(flc!("core_failed_to_write_data_to_cache", file = source.to_string_lossy(), reason = reason)),
+    }
+}
+
+pub(crate) fn save_and_connect_cache_generalized_by_path<C: CommonData, K>(cache_file_name: &str, vec_file_entry: &[K], _loaded_hash_map: BTreeMap<String, K>, common_data: &mut C)
+where
+    K: serde::de::DeserializeOwned + Serialize + ResultEntry + Sized + Send + Sync + Clone,
+{
+    if common_data.get_use_cache() {
+        save_new_cache_records(cache_file_name, vec_file_entry, 0, common_data);
+    }
 }
 
 #[cfg(test)]

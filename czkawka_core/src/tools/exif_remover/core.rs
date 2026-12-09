@@ -163,9 +163,10 @@ impl ExifRemover {
 
         progress_handler.join_thread();
 
+        self.save_to_cache(&vec_file_entry, loaded_hash_map, stop_flag, progress_sender);
         vec_file_entry.extend(records_already_cached.into_values());
 
-        self.save_to_cache(&vec_file_entry, loaded_hash_map, stop_flag, progress_sender);
+        
 
         // After saving to cache, remove ignored tags - because in cache we need to store full info about tags
         for entry in &mut vec_file_entry {

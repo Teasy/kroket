@@ -410,6 +410,40 @@ impl LegacyIndex {
     }
 }
 
+/// Read an unindexed legacy binary one record at a time. Never create an
+/// index implicitly and never retain unrelated entries in the scan result.
+pub(crate) fn stream_legacy<T: DeserializeOwned + ResultEntry>(
+    source: &Path, requests: &BTreeMap<&str, (u64, u64)>,
+) -> io::Result<Selected<T>> {
+    let mut result = Selected::default();
+    if requests.is_empty() { return Ok(result); }
+    let mut file = File::open(source)?;
+    let stamp = SourceStamp::read(&mut file)?;
+    let mut reader = CountReader { inner: BufReader::with_capacity(BUFFER_BYTES, file), position: 0 };
+    let count: u64 = decode(&mut reader)?;
+    if count > stamp.bytes { return Err(invalid("Invalid legacy record count")); }
+    for _ in 0..count {
+        let entry: T = decode(&mut reader)?;
+        if let Some(key) = entry.get_path().to_str() {
+            if let Some(&(size, modified)) = requests.get(key) {
+                if entry.get_size() == size && entry.get_modified_date() == modified {
+                    result.entries.insert(key.to_owned(), entry);
+                } else {
+                    result.stale.insert(key.to_owned());
+                }
+            }
+        }
+        result.stats.records_decoded += 1;
+    }
+    if reader.position != stamp.bytes { return Err(invalid("Unexpected legacy cache length")); }
+    result.stats.source_bytes = reader.position;
+    let mut file = reader.inner.into_inner();
+    if SourceStamp::read(&mut file)? != stamp || SourceStamp::read(&mut File::open(source)?)? != stamp {
+        return Err(invalid("Legacy cache changed during streaming read"));
+    }
+    Ok(result)
+}
+
 fn validate_record<T: ResultEntry>(key: &str, location: &RecordLocation, record: &T, consumed: u64) -> io::Result<()> {
     if consumed != location.length || record.get_path().to_str() != Some(key)
         || record.get_size() != location.size || record.get_modified_date() != location.modified {

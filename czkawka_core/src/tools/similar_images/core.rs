@@ -162,9 +162,10 @@ impl SimilarImages {
 
         progress_handler.join_thread();
 
+        self.save_to_cache(&vec_file_entry, loaded_hash_map);
         vec_file_entry.extend(records_already_cached.into_values());
 
-        self.save_to_cache(&vec_file_entry, loaded_hash_map);
+        
 
         // All valid entries are used to create bktree used to check for hash similarity
         for file_entry in vec_file_entry {

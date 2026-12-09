@@ -158,9 +158,10 @@ impl SameMusic {
 
         let progress_handler = prepare_thread_handler_common(progress_sender, ToolStage::SameMusic(mode, SameMusicStage::SavingFingerprintCache), 0, 0);
 
+        self.save_cache(&vec_file_entry, loaded_hash_map, false);
         vec_file_entry.extend(records_already_cached.into_values());
 
-        self.save_cache(&vec_file_entry, loaded_hash_map, false);
+        
 
         self.music_entries = vec_file_entry;
 
@@ -215,9 +216,10 @@ impl SameMusic {
         progress_handler.join_thread();
         let progress_handler = prepare_thread_handler_common(progress_sender, ToolStage::SameMusic(mode, SameMusicStage::SavingTagsCache), 0, 0);
 
+        self.save_cache(&vec_file_entry, loaded_hash_map, true);
         vec_file_entry.extend(records_already_cached.into_values());
 
-        self.save_cache(&vec_file_entry, loaded_hash_map, true);
+        
 
         self.music_entries = vec_file_entry;
 

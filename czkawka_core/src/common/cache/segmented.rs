@@ -26,6 +26,14 @@ pub(crate) struct Segment {
     pub(crate) records: u64,
     pub(crate) bytes: u64,
     pub(crate) crc32: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<SegmentFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SegmentFile {
+    generation: String,
+    slot: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,14 +70,15 @@ fn segment_path(generation: &Path, index: usize) -> PathBuf {
     generation.join(format!("segment-{index:06}.bin"))
 }
 
+fn valid_generation(name: &str) -> bool {
+    name.starts_with("gen-") && name.len() > 4 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if manifest.version != FORMAT_VERSION {
         return Err(format!("Unsupported cache format {}", manifest.version));
     }
-    if !manifest.generation.starts_with("gen-")
-        || manifest.generation.len() <= 4
-        || !manifest.generation.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
+    if !valid_generation(&manifest.generation) {
         return Err("Invalid cache generation name".to_string());
     }
     if !(MAGIC.len() as u64 + 4..=MAX_SEGMENT_BYTES).contains(&manifest.segment_limit) {
@@ -77,7 +86,8 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     }
     let mut previous: Option<&str> = None;
     for segment in &manifest.segments {
-        if segment.records == 0
+        if segment.file.as_ref().is_some_and(|file| !valid_generation(&file.generation))
+            || segment.records == 0
             || segment.bytes < MAGIC.len() as u64 + 4
             || segment.bytes > manifest.segment_limit
             || segment.first_key > segment.last_key
@@ -107,6 +117,12 @@ impl Snapshot {
     pub(crate) fn segment_for_key(&self, key: &str) -> Option<usize> {
         let index = self.manifest.segments.partition_point(|s| s.last_key.as_str() < key);
         self.manifest.segments.get(index).filter(|s| s.first_key.as_str() <= key).map(|_| index)
+    }
+
+    fn segment_file_path(&self, index: usize) -> Result<PathBuf, String> {
+        let segment = self.manifest.segments.get(index).ok_or("Invalid cache segment index")?;
+        let (generation, slot) = segment.file.as_ref().map_or((self.manifest.generation.as_str(), index), |file| (file.generation.as_str(), file.slot));
+        Ok(segment_path(&self.root.join(generation), slot))
     }
 
     /// Visit each requested segment once, and retain only records matching
@@ -155,7 +171,7 @@ impl Snapshot {
         mut visitor: impl FnMut(T) -> Result<(), String>,
     ) -> Result<(), String> {
         let segment = self.manifest.segments.get(index).ok_or_else(|| "Invalid cache segment index".to_string())?;
-        let path = segment_path(&self.root.join(&self.manifest.generation), index);
+        let path = self.segment_file_path(index)?;
         let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if file.metadata().map_err(|e| e.to_string())?.len() != segment.bytes {
             return Err(format!("Cache segment length mismatch: {}", path.display()));
@@ -234,7 +250,7 @@ impl PendingSegment {
     fn finish(mut self) -> Result<Segment, String> {
         self.writer.flush().map_err(|e| e.to_string())?;
         self.writer.get_ref().sync_all().map_err(|e| e.to_string())?;
-        Ok(Segment { first_key: self.first_key, last_key: self.last_key, records: self.records, bytes: self.bytes, crc32: self.checksum.finalize() })
+        Ok(Segment { first_key: self.first_key, last_key: self.last_key, records: self.records, bytes: self.bytes, crc32: self.checksum.finalize(), file: None })
     }
 }
 
@@ -254,6 +270,17 @@ pub(crate) fn write_snapshot<'a, T: Serialize + 'a>(
     let generation = tempfile::Builder::new().prefix("gen-").tempdir_in(root).map_err(|e| e.to_string())?;
     let name = generation.path().file_name().and_then(|s| s.to_str()).ok_or_else(|| "Invalid generation name".to_string())?.to_owned();
     let mut manifest = Manifest { version: FORMAT_VERSION, generation: name, segment_limit, segments: Vec::new() };
+    manifest.segments = write_segments(generation.path(), 0, entries, segment_limit)?;
+    publish_manifest(root, generation, manifest)
+}
+
+fn write_segments<'a, T: Serialize + 'a>(
+    generation: &Path,
+    start_slot: usize,
+    entries: impl IntoIterator<Item = (&'a str, &'a T)>,
+    segment_limit: u64,
+) -> Result<Vec<Segment>, String> {
+    let mut segments = Vec::new();
     let mut pending: Option<PendingSegment> = None;
     let mut previous: Option<&str> = None;
     let mut payload = Vec::new();
@@ -270,16 +297,20 @@ pub(crate) fn write_snapshot<'a, T: Serialize + 'a>(
             return Err(format!("Record exceeds cache segment limit: {key}"));
         }
         if pending.as_ref().is_some_and(|segment| segment.bytes + record_bytes > segment_limit) {
-            manifest.segments.push(pending.take().expect("open segment").finish()?);
+            segments.push(pending.take().expect("open segment").finish()?);
         }
         if pending.is_none() {
-            pending = Some(PendingSegment::new(&segment_path(generation.path(), manifest.segments.len()), key)?);
+            pending = Some(PendingSegment::new(&segment_path(generation, start_slot + segments.len()), key)?);
         }
         pending.as_mut().expect("open segment").append(key, &payload)?;
     }
     if let Some(segment) = pending {
-        manifest.segments.push(segment.finish()?);
+        segments.push(segment.finish()?);
     }
+    Ok(segments)
+}
+
+fn publish_manifest(root: &Path, generation: tempfile::TempDir, manifest: Manifest) -> Result<Manifest, String> {
     validate_manifest(&manifest)?;
     #[cfg(unix)]
     File::open(generation.path()).and_then(|file| file.sync_all()).map_err(|e| e.to_string())?;
@@ -292,6 +323,91 @@ pub(crate) fn write_snapshot<'a, T: Serialize + 'a>(
     #[cfg(unix)]
     File::open(root).and_then(|file| file.sync_all()).map_err(|e| e.to_string())?;
     Ok(manifest)
+}
+
+/// Caller holds the per-cache lock. Reuse untouched immutable segment files;
+/// only affected key ranges are decoded and rewritten. No legacy file is changed.
+pub(crate) fn update_snapshot<T: DeserializeOwned + Serialize + ResultEntry>(
+    root: &Path, updates: &BTreeMap<String, &T>, segment_limit: u64,
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let Some(old) = Snapshot::open(root)? else {
+        write_snapshot(root, updates.iter().map(|(key, entry)| (key.as_str(), *entry)), segment_limit)?;
+        return Ok(());
+    };
+    // Existing segment size stays in force until an explicit maintenance operation.
+    let limit = old.manifest.segment_limit;
+    let generation = tempfile::Builder::new().prefix("gen-").tempdir_in(root).map_err(|e| e.to_string())?;
+    let name = generation.path().file_name().and_then(|s| s.to_str()).ok_or("Invalid generation name")?.to_owned();
+    let mut groups: BTreeMap<usize, BTreeMap<&str, &T>> = BTreeMap::new();
+    for (key, value) in updates {
+        let index = old.manifest.segments.partition_point(|segment| segment.last_key.as_str() < key.as_str());
+        groups.entry(index).or_default().insert(key.as_str(), *value);
+    }
+    let mut manifest = Manifest { version: FORMAT_VERSION, generation: name.clone(), segment_limit: limit, segments: Vec::new() };
+    let mut slot = 0;
+    for index in 0..=old.manifest.segments.len() {
+        if let Some(changes) = groups.remove(&index) {
+            let mut old_entries: BTreeMap<String, T> = BTreeMap::new();
+            if let Some(segment) = old.manifest.segments.get(index) {
+                let mut previous: Option<String> = None;
+                old.visit_segment::<T>(index, |record| {
+                    let key = record.get_path().to_str().ok_or("Invalid UTF-8 path")?.to_owned();
+                    if key < segment.first_key || key > segment.last_key
+                        || previous.as_ref().is_some_and(|last| last >= &key)
+                        || (previous.is_none() && key != segment.first_key) {
+                        return Err("Invalid segment key order".to_string());
+                    }
+                    previous = Some(key.clone());
+                    if !changes.contains_key(key.as_str()) {
+                        old_entries.insert(key, record);
+                    }
+                    Ok(())
+                })?;
+                if previous.as_deref() != Some(segment.last_key.as_str()) {
+                    return Err("Segment last path disagrees with manifest".to_string());
+                }
+            }
+            let mut merged: BTreeMap<&str, &T> = old_entries.iter().map(|(key, entry)| (key.as_str(), entry)).collect();
+            merged.extend(changes);
+            let mut written = write_segments(generation.path(), slot, merged, limit)?;
+            for segment in &mut written {
+                segment.file = Some(SegmentFile { generation: name.clone(), slot });
+                slot += 1;
+            }
+            manifest.segments.extend(written);
+        } else if let Some(segment) = old.manifest.segments.get(index) {
+            let mut segment = segment.clone();
+            if segment.file.is_none() {
+                segment.file = Some(SegmentFile { generation: old.manifest.generation.clone(), slot: index });
+            }
+            manifest.segments.push(segment);
+        }
+    }
+    publish_manifest(root, generation, manifest)?;
+    Ok(())
+}
+
+/// Optional JSON export of the active overlay only. The legacy JSON is untouched.
+pub(crate) fn export_json<T: DeserializeOwned + Serialize>(root: &Path) -> Result<(), String> {
+    use serde::ser::SerializeSeq;
+    let Some(snapshot) = Snapshot::open(root)? else { return Ok(()); };
+    let mut temporary = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+    {
+        let mut writer = BufWriter::new(temporary.as_file_mut());
+        let mut serializer = serde_json::Serializer::new(&mut writer);
+        let mut sequence = serde::Serializer::serialize_seq(&mut serializer, None).map_err(|e| e.to_string())?;
+        for index in 0..snapshot.manifest.segments.len() {
+            snapshot.visit_segment::<T>(index, |record| sequence.serialize_element(&record).map_err(|e| e.to_string()))?;
+        }
+        sequence.end().map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    temporary.as_file().sync_all().map_err(|e| e.to_string())?;
+    temporary.persist(root.join("overlay.json")).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -434,5 +550,31 @@ mod tests {
         let needed = *wanted.iter().next().unwrap();
         fs::remove_file(segment_path(&directory.path().join(&manifest.generation), needed)).unwrap();
         assert!(snapshot.lookup_batch::<Entry>(&requests).is_err());
+    }
+
+    #[test]
+    fn update_reuses_unrelated_segment_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries: Vec<Entry> = (0..50).map(|i| Entry {
+            path: PathBuf::from(format!("D:/files/{i:03}")), size: i, modified: 10, hash: vec![0; 60],
+        }).collect();
+        write_snapshot(directory.path(), entries.iter().map(|entry| (entry.path.to_str().unwrap(), entry)), 400).unwrap();
+        let before = Snapshot::open(directory.path()).unwrap().unwrap();
+        let untouched = before.segment_file_path(0).unwrap();
+        let changed = Entry { path: entries[40].path.clone(), size: 500, modified: 20, hash: vec![1; 60] };
+        let new = Entry { path: PathBuf::from("Z:/new"), size: 1, modified: 20, hash: vec![2; 60] };
+        let updates = BTreeMap::from([(changed.path.to_str().unwrap().to_owned(), &changed), (new.path.to_str().unwrap().to_owned(), &new)]);
+        update_snapshot(directory.path(), &updates, 400).unwrap();
+        let after = Snapshot::open(directory.path()).unwrap().unwrap();
+        assert_eq!(untouched, after.segment_file_path(0).unwrap());
+        let requests = BTreeMap::from([
+            (entries[0].path.to_str().unwrap(), (entries[0].size, entries[0].modified)),
+            (changed.path.to_str().unwrap(), (changed.size, changed.modified)),
+            (new.path.to_str().unwrap(), (new.size, new.modified)),
+        ]);
+        let selected = after.lookup_batch::<Entry>(&requests).unwrap();
+        assert_eq!(selected.entries.len(), 3);
+        assert_eq!(&selected.entries[changed.path.to_str().unwrap()], &changed);
+        assert_eq!(&selected.entries[new.path.to_str().unwrap()], &new);
     }
 }

@@ -260,6 +260,14 @@ pub fn clean_all_cache_files(stop_flag: &Arc<AtomicBool>, cache_progress_sender:
         checked_entries.store(0, Ordering::Relaxed);
         all_entries.store(0, Ordering::Relaxed);
 
+        let _cache_lock = match super::overlay::lock_cache(&path) {
+            Ok(lock) => lock,
+            Err(error) => {
+                stats.files_with_errors += 1;
+                stats.errors.push(format!("{file_name}: {error}"));
+                continue;
+            }
+        };
         let result = match cache_type {
             CacheType::Duplicates => clean_cache_file_typed::<DuplicateEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::MusicTags | CacheType::MusicFingerprints => clean_cache_file_typed::<MusicEntry>(&path, stop_flag, &checked_entries, &all_entries),

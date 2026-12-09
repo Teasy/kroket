@@ -121,11 +121,12 @@ impl VideoOptimizer {
             .collect();
 
         self.common_data.text_messages.warnings.extend(entries.iter().filter_map(|e| e.error.as_ref()).cloned());
+        self.save_video_transcode_cache(&entries, loaded_hash_map);
         entries.extend(records_already_cached.into_values());
 
         progress_handler.join_thread();
 
-        self.save_video_transcode_cache(&entries, loaded_hash_map);
+        
 
         entries.retain(|e| e.error.is_none() && !params.excluded_codecs.contains(&e.codec));
 
@@ -177,11 +178,12 @@ impl VideoOptimizer {
             .text_messages
             .warnings
             .extend(vec_file_entry.iter().filter_map(|e| e.error.as_ref()).cloned());
+        self.save_video_crop_cache(&vec_file_entry, &params, loaded_hash_map);
         vec_file_entry.extend(records_already_cached.into_values());
 
         progress_handler.join_thread();
 
-        self.save_video_crop_cache(&vec_file_entry, &params, loaded_hash_map);
+        
 
         vec_file_entry.retain(|e| e.error.is_none() && e.new_image_dimensions != (0, 0, 0, 0));
 

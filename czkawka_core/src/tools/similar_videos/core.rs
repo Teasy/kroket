@@ -207,9 +207,10 @@ impl SimilarVideos {
         progress_handler.join_thread();
 
         // Just connect loaded results with already calculated hashes
+        self.save_cache(&vec_file_entry, loaded_hash_map);
         vec_file_entry.extend(records_already_cached.into_values());
 
-        self.save_cache(&vec_file_entry, loaded_hash_map);
+        
 
         let mut hashmap_with_file_entries: IndexMap<String, VideosEntry> = Default::default();
         let mut signatures: Vec<VideoSignature> = Vec::new();
@@ -457,9 +458,10 @@ impl SimilarVideos {
 
         let progress_handler = prepare_thread_handler_common(progress_sender, ToolStage::SimilarVideos(mode, SimilarVideosStage::SavingAudioCache), 0, 0);
 
+        save_and_connect_cache_generalized_by_path(&get_similar_videos_audio_cache_file(), &vec_audio_entries, loaded_hash_map, self);
         vec_audio_entries.extend(records_already_cached.into_values());
 
-        save_and_connect_cache_generalized_by_path(&get_similar_videos_audio_cache_file(), &vec_audio_entries, loaded_hash_map, self);
+        
 
         self.audio_to_check = vec_audio_entries.into_iter().map(|e| (e.path.to_string_lossy().to_string(), e)).collect();
 

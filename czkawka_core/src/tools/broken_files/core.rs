@@ -557,9 +557,10 @@ impl BrokenFiles {
         progress_handler.join_thread();
 
         // Just connect loaded results with already calculated
+        self.save_to_cache(&vec_file_entry, loaded_hash_map);
         vec_file_entry.extend(records_already_cached.into_values());
 
-        self.save_to_cache(&vec_file_entry, loaded_hash_map);
+        
 
         self.broken_files = vec_file_entry.into_iter().filter(|f| f.has_errors()).collect();
 
