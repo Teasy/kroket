@@ -125,7 +125,7 @@ pub(crate) fn save<'a, T: DeserializeOwned + Serialize + ResultEntry + 'a>(
     source: &Path, entries: impl IntoIterator<Item = &'a T>, minimum_size: u64, json: bool,
 ) -> Result<usize, String> {
     let updates: BTreeMap<String, &T> = entries.into_iter().filter(|entry| entry.get_size() >= minimum_size)
-        .map(|entry| (entry.get_path().to_string_lossy().into_owned(), entry)).collect();
+        .filter_map(|entry| entry.get_path().to_str().map(|key| (key.to_owned(), entry))).collect();
     if updates.is_empty() { return Ok(0); }
     let _lock = lock_cache(source)?;
     let root = root_for(source);
@@ -194,5 +194,26 @@ mod tests {
         assert_eq!(load::<Entry>(&source, &requests).unwrap().0.len(), 2);
         assert_eq!(fs::read(json).unwrap(), bytes);
         assert!(!source.exists());
+    }
+
+    #[test]
+    fn failed_overlay_update_leaves_legacy_and_active_manifest_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("cache.bin");
+        let legacy = vec![entry("D:/old", 10, 1, "legacy")];
+        let original = bincode::DefaultOptions::new().serialize(&legacy).unwrap();
+        fs::write(&source, &original).unwrap();
+        let first = entry("D:/new", 20, 2, "new");
+        let root = root_for(&source);
+        segmented::write_snapshot(&root, [("D:/new", &first)], 128).unwrap();
+        let manifest = fs::read(root.join("manifest.json")).unwrap();
+        let too_big = entry("D:/new", 21, 3, &"x".repeat(1024));
+        assert!(save(&source, [&too_big], 0, false).is_err());
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(fs::read(root.join("manifest.json")).unwrap(), manifest);
+        let requests = BTreeMap::from([("D:/old", (10, 1)), ("D:/new", (20, 2))]);
+        let (hits, _) = load::<Entry>(&source, &requests).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits["D:/new"], first);
     }
 }

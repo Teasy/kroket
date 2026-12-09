@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -382,18 +382,13 @@ where
     let removed_count = original_count - remaining_count;
 
     let size_after = if removed_count > 0 {
-        let tmp_file_path = cache_path.with_extension("tmp");
-
-        let tmp_file = fs::File::create(&tmp_file_path).map_err(|e| format!("Cannot create temporary file: {e}"))?;
-        let writer = BufWriter::new(tmp_file);
-        let options = bincode::DefaultOptions::new().with_limit(MEMORY_LIMIT);
-        options
-            .serialize_into(writer, &filtered_entries)
-            .map_err(|e| format!("Cannot serialize cleaned data to temporary file: {e}"))?;
-
-        let new_size = fs::metadata(&tmp_file_path).map_or(size_before, |m| m.len());
-
-        fs::rename(&tmp_file_path, cache_path).map_err(|e| format!("Cannot replace original cache file: {e}"))?;
+        let Some(new_size) = replace_cleaned_cache(cache_path, stop_flag, |writer| {
+            bincode::DefaultOptions::new().with_limit(MEMORY_LIMIT)
+                .serialize_into(writer, &filtered_entries)
+                .map_err(|e| format!("Cannot serialize cleaned data to temporary file: {e}"))
+        })? else {
+            return Ok(None);
+        };
 
         debug!(
             "Cleaned cache file \"{}\": removed {} entries, {} remaining, size reduced from {} to {} bytes",
@@ -410,6 +405,30 @@ where
     };
 
     Ok(Some((original_count, remaining_count, size_before, size_after)))
+}
+
+/// Never replace a legacy cache unless the complete temporary file was
+/// successfully written, flushed and synced. A failed or cancelled operation
+/// leaves the original file alone; NamedTempFile cleans up the staging file.
+fn replace_cleaned_cache(
+    cache_path: &Path,
+    stop_flag: &AtomicBool,
+    write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> Result<(), String>,
+) -> Result<Option<u64>, String> {
+    let parent = cache_path.parent().ok_or("Cache path has no parent")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("Cannot create temporary cache: {e}"))?;
+    {
+        let mut writer = BufWriter::new(temporary.as_file_mut());
+        write(&mut writer)?;
+        writer.flush().map_err(|e| format!("Cannot flush temporary cache: {e}"))?;
+    }
+    temporary.as_file().sync_all().map_err(|e| format!("Cannot sync temporary cache: {e}"))?;
+    let size = temporary.as_file().metadata().map_err(|e| format!("Cannot measure temporary cache: {e}"))?.len();
+    if stop_flag.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    temporary.persist(cache_path).map_err(|e| format!("Cannot replace original cache file: {e}"))?;
+    Ok(Some(size))
 }
 
 #[cfg(test)]
@@ -781,5 +800,28 @@ mod tests {
         assert_eq!(deserialized.timestamps[0].last_cleaned_timestamp, 1000);
         assert_eq!(deserialized.timestamps[1].cache_file_name, "cache2.bin");
         assert_eq!(deserialized.timestamps[1].last_cleaned_timestamp, 2000);
+    }
+
+    #[test]
+    fn failed_or_cancelled_legacy_replacement_preserves_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.bin");
+        let original = b"original legacy cache must survive";
+        fs::write(&path, original).unwrap();
+        let stop = AtomicBool::new(false);
+        let failed = replace_cleaned_cache(&path, &stop, |writer| {
+            writer.write_all(b"partial replacement").map_err(|e| e.to_string())?;
+            Err("simulated write failure".to_string())
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let cancelled = replace_cleaned_cache(&path, &stop, |writer| {
+            writer.write_all(b"complete replacement").map_err(|e| e.to_string())?;
+            stop.store(true, Ordering::Relaxed);
+            Ok(())
+        }).unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
