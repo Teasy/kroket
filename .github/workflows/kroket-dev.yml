@@ -1,0 +1,51 @@
+name: Kroket Windows development build
+
+on:
+  push:
+    branches: [kroket-dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-x64:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install MinGW
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 mingw-w64-x86-64-dev
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal
+          rustup default 1.94.1
+          rustup target add x86_64-pc-windows-gnu
+      - name: Cache Rust dependencies and build outputs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-kroket-gnu-1.94.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-kroket-gnu-1.94.1-${{ hashFiles('Cargo.lock') }}-
+      - name: Compile unmodified Krokiet
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu --bin krokiet
+      - name: Prepare artifact
+        run: |
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/krokiet.exe dist/kroket.exe
+          file dist/kroket.exe
+          sha256sum dist/kroket.exe > dist/SHA256SUMS.txt
+          git rev-parse HEAD > dist/COMMIT.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kroket-windows-x64-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
