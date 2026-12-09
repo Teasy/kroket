@@ -14,7 +14,7 @@ use humansize::{BINARY, format_size};
 use indexmap::IndexMap;
 use log::{debug, error};
 use once_cell::sync::Lazy;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 use crate::common::cache::cleaning::{should_clean_cache, update_cleaning_timestamp};
@@ -153,11 +153,11 @@ where
     for<'a> T: Deserialize<'a> + ResultEntry + Sized + Send + Sync + Clone,
 {
     debug!("Converting cache BtreeMap<u64, Vec<T>> into IndexMap<String, (u64, u64)>");
-    let used_files: IndexMap<String, (u64, u64)> = cache_not_converted
+    let used_files: IndexMap<std::borrow::Cow<'_, str>, (u64, u64)> = cache_not_converted
         .iter()
         .flat_map(|(size, vec)| {
             vec.iter()
-                .map(move |file_entry| (file_entry.get_path().to_string_lossy().into_owned(), (*size, file_entry.get_modified_date())))
+                .map(move |file_entry| (file_entry.get_path().to_string_lossy(), (*size, file_entry.get_modified_date())))
         })
         .collect();
     debug!("Converted cache BtreeMap<u64, Vec<T>> into IndexMap<String, (u64, u64)>");
@@ -249,20 +249,18 @@ where
 
         let effective_delete_outdated = delete_outdated_cache && should_clean;
 
-        vec_loaded_entries = vec_loaded_entries
-            .into_par_iter()
-            .filter(|file_entry| {
-                if !check_func(file_entry) {
-                    return false;
-                }
-
-                if effective_delete_outdated && !file_entry.get_path().exists() {
-                    return false;
-                }
-
-                true
-            })
-            .collect();
+        // Retain in place: parallel metadata checks need only a compact decision vector,
+        // rather than a second Vec<T> containing every surviving cache record.
+        if effective_delete_outdated {
+            let keep: Vec<bool> = vec_loaded_entries
+                .par_iter()
+                .map(|entry| check_func(entry) && entry.get_path().exists())
+                .collect();
+            let mut decisions = keep.into_iter();
+            vec_loaded_entries.retain(|_| decisions.next().expect("one decision per cache entry"));
+        } else {
+            vec_loaded_entries.retain(|entry| check_func(entry));
+        }
 
         if effective_delete_outdated {
             update_cleaning_timestamp(cache_file_name);
@@ -310,13 +308,14 @@ where
 
     for (size, vec_file_entry) in items_to_check {
         if let Some(cached_vec_file_entry) = loaded_hash_map.get(&size) {
-            let mut cached_path_entries: IndexMap<&Path, K> = IndexMap::new();
+            // Borrow records for lookup; clone only entries actually used by this scan.
+            let mut cached_path_entries: IndexMap<&Path, &K> = IndexMap::new();
             for file_entry in cached_vec_file_entry {
-                cached_path_entries.insert(file_entry.get_path(), file_entry.clone());
+                cached_path_entries.insert(file_entry.get_path(), file_entry);
             }
             for file_entry in vec_file_entry {
                 if let Some(cached_file_entry) = cached_path_entries.swap_remove(file_entry.get_path()) {
-                    records_already_cached.entry(size).or_default().push(cached_file_entry);
+                    records_already_cached.entry(size).or_default().push((*cached_file_entry).clone());
                 } else {
                     non_cached_files_to_check.entry(size).or_default().push(file_entry);
                 }
@@ -382,11 +381,7 @@ where
     if !common_data.get_use_cache() {
         return;
     }
-    let mut all_results: BTreeMap<String, K> = Default::default();
-
-    for (name, file_entry) in loaded_hash_map {
-        all_results.insert(name, file_entry);
-    }
+    let mut all_results = loaded_hash_map;
     for file_entry in vec_file_entry.iter().cloned() {
         all_results.insert(file_entry.get_path().to_string_lossy().to_string(), file_entry);
     }
@@ -593,6 +588,28 @@ mod tests {
 
         let loaded = loaded_cache.unwrap();
         assert!(!loaded.is_empty(), "Should load entries");
+    }
+
+    #[test]
+    fn test_size_cache_keeps_unrelated_entries_and_rejects_stale_entries() {
+        setup_cache_path();
+        let original = [
+            TestEntry::new("selected/unchanged", 100, 10, 42),
+            TestEntry::new("selected/changed", 100, 10, 43),
+            TestEntry::new("unrelated/other", 100, 10, 44),
+        ];
+        let cache: BTreeMap<String, TestEntry> = original.iter().cloned()
+            .map(|entry| (entry.path.to_string_lossy().into_owned(), entry)).collect();
+        let cache_name = format!("test_a2_size_filter_{}", std::process::id());
+        assert!(save_cache_to_file_generalized(&cache_name, &cache, false, 0).warnings.is_empty());
+        let selected = BTreeMap::from([(100, vec![
+            TestEntry::new("selected/unchanged", 100, 10, 0),
+            TestEntry::new("selected/changed", 100, 11, 0),
+        ])]);
+        let (messages, loaded) = load_cache_from_file_generalized_by_size::<TestEntry>(&cache_name, false, &selected);
+        assert!(messages.warnings.is_empty());
+        let loaded = loaded.expect("cache should load");
+        assert_eq!(loaded.get(&100).unwrap(), &vec![original[0].clone(), original[2].clone()]);
     }
 
     #[test]

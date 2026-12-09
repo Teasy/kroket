@@ -35,17 +35,60 @@ jobs:
           key: ${{ runner.os }}-kroket-gnu-1.94.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
             ${{ runner.os }}-kroket-gnu-1.94.1-${{ hashFiles('Cargo.lock') }}-
-      - name: Compile unmodified Krokiet
+      - name: Compile kroket
         run: cargo build --locked --release --target x86_64-pc-windows-gnu --bin krokiet
       - name: Prepare artifact
         run: |
           mkdir -p dist
           cp target/x86_64-pc-windows-gnu/release/krokiet.exe dist/kroket.exe
+          x86_64-w64-mingw32-strip --strip-all dist/kroket.exe
           file dist/kroket.exe
-          sha256sum dist/kroket.exe > dist/SHA256SUMS.txt
+          version="$(cat krokiet/kroket-version.txt)"
+          strings -el dist/kroket.exe | grep -Fx "kroket $version"
+          strings -el dist/kroket.exe | grep -Fx "Git commit: $GITHUB_SHA"
+          (cd dist && sha256sum kroket.exe > SHA256SUMS.txt)
           git rev-parse HEAD > dist/COMMIT.txt
+          cp krokiet/kroket-version.txt dist/VERSION.txt
       - uses: actions/upload-artifact@v6
         with:
           name: kroket-windows-x64-${{ github.sha }}
           path: dist/
           if-no-files-found: error
+          retention-days: 7
+
+  cache-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup default 1.94.1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-kroket-test-1.94.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-kroket-test-1.94.1-${{ hashFiles('Cargo.lock') }}-
+      - run: cargo test --locked -p czkawka_core --lib common::cache::tests
+      - run: cargo test --locked -p czkawka_core --lib tools::duplicate::tests
+
+  publish:
+    needs: [windows-x64, cache-tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: kroket-windows-x64-${{ github.sha }}
+          path: dist
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          test "$(cat COMMIT.txt)" = "$GITHUB_SHA"
+          version="$(cat VERSION.txt)"
+          gh release create "kroket-$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "kroket $version" --notes "Windows x64. Source commit: $GITHUB_SHA. Software renderer default; see commit for changes." kroket.exe SHA256SUMS.txt COMMIT.txt VERSION.txt

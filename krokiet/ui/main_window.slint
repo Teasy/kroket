@@ -59,7 +59,8 @@ export component MainWindow inherits Window {
     callback show_rename_single_file_popup(int, string); // Single-row rename, Rust -> Slint - (row_idx, current_name) prefilled into the popup
     callback show_error_popup(string); // Generic error message popup, Rust -> Slint
 
-    title <=> Translations.main_window_title_text;
+    in-out property <string> kroket_version: "dev";
+    title: "kroket " + root.kroket_version;
 
     min-width: 300px;
     preferred-width: 800px;
@@ -236,7 +237,7 @@ export component MainWindow inherits Window {
 
             Text {
                 font-size: FontSizes.normal;
-                text: "Krokiet\n12.0.2";
+                text: "kroket\n" + root.kroket_version;
                 vertical-alignment: center;
                 horizontal-alignment: center;
             }

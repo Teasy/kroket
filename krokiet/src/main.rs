@@ -128,6 +128,7 @@ fn main() {
 
     setup_logger(false, "krokiet", filtering_messages);
     print_version_mode("Krokiet");
+    info!("kroket {} | commit {}", env!("KROKET_VERSION"), env!("KROKET_GIT_COMMIT"));
     print_infos_and_warnings(config_cache_path_set_result.infos, config_cache_path_set_result.warnings);
     print_krokiet_features();
     gpu_info::log_session_info();
@@ -157,6 +158,7 @@ fn main() {
         }
     };
 
+    app.set_kroket_version(env!("KROKET_VERSION").into());
     gpu_info::log_graphics_info_on_renderer_setup(app.window());
 
     #[cfg(feature = "audio")]

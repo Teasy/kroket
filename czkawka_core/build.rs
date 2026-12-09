@@ -1,4 +1,7 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-changed=build.rs");
+    // Keep upstream build metadata fresh when a cached dependency is reused.
     let rust_version = match rustc_version::version_meta() {
         Ok(meta) => {
             let rust_v = meta.semver.to_string();

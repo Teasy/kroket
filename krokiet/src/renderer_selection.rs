@@ -5,16 +5,16 @@ use log::{error, info, warn};
 const SLINT_BACKEND_ENV: &str = "SLINT_BACKEND";
 const ATTEMPT_ENV: &str = "KROKIET_RENDERER_ATTEMPT";
 
-// Slint's own default order differs (wgpu before OpenGL, vello last), so the order has to be forced explicitly
+// Kroket uses software by default; retain the existing explicit environment override and fallback.
 const PREFERRED_RENDERERS: &[&str] = &[
+    #[cfg(any(feature = "software", feature = "winit_software"))]
+    "software",
     #[cfg(any(feature = "femtovg", feature = "winit_femtovg"))]
     "femtovg",
     #[cfg(feature = "femtovg_wgpu")]
     "femtovg-wgpu",
     #[cfg(feature = "vello")]
     "vello",
-    #[cfg(any(feature = "software", feature = "winit_software"))]
-    "software",
 ];
 
 fn attempt_from_env() -> Option<usize> {
