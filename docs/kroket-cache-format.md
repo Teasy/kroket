@@ -32,3 +32,16 @@ The writer serializes each record once using a reusable buffer and buffered outp
 ## Build checkpoints
 
 Pushes run core regression tests. Windows executable generation is opt-in via manual workflow dispatch or a commit message containing [build-exe]. Releases still use the stable filename kroket.exe and a versioned Git tag.
+
+## Revised A5: legacy cache sidecar index
+
+No automatic migration. Existing binary caches remain unchanged; later batches use them as a read-only base and store new or modified records in the segmented cache. Index creation is explicitly requested by the user; A5 implements the engine, not a GUI or startup hook.
+
+For each legacy cache.bin the sidecar is cache.idx. A single streaming pass decodes the bincode vector one record at a time, using a buffered counting reader. There is no whole-cache deserialization or in-memory index table. Two temporary files hold the fixed-width table and UTF-8 key area; the completed sidecar is synced and atomically replaces any previous sidecar. The source file is never opened for writing. Cancellation, decode failure, invalid ordering or source modification leaves the old index unchanged.
+
+Layout (little-endian):
+- 76-byte header: KROKIDX1, source length, source modification seconds and nanoseconds, BLAKE3 sample fingerprint, record count, key-area size.
+- 44 bytes per record: source offset, record length, original file size, original file modification date, key offset, key length.
+- Concatenated UTF-8 path keys.
+
+The existing binary writer emits records sorted by path keys (BTreeMap). The indexer checks strict ordering and rejects unexpected unsorted or duplicate paths rather than publishing an incorrect index. A6 must handle such sources conservatively; JSON-only legacy caches continue on the legacy path for now. A5 implements binary search directly in the sidecar and exact bounded record reads that check path, size, date and consumed length. The source stamp uses the file's metadata plus samples at the beginning, middle and end, not a full-file digest; it detects ordinary rewrites, not all possible same-size same-timestamp mutations. Concurrent writers must be excluded in A6/A7. A6 will add batched lookups and coalesced source reads in offset order, and A7 will add overlay precedence and safe cache updates. A8 will add user-driven indexing, progress and cancellation controls. No application startup, original cache format, cleaner or thumbnail behavior is changed by A5.

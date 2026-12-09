@@ -1,6 +1,8 @@
 #![allow(clippy::useless_let_if_seq)]
 
 mod cleaning;
+#[allow(dead_code, reason = "Legacy index integration begins in A6")]
+mod legacy_index;
 #[allow(dead_code, reason = "Storage engine will be integrated with scan and maintenance in A5")]
 mod segmented;
 

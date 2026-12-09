@@ -71,6 +71,7 @@ jobs:
           key: ${{ runner.os }}-kroket-test-1.94.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
             ${{ runner.os }}-kroket-test-1.94.1-${{ hashFiles('Cargo.lock') }}-
+      - run: cargo test --locked -p czkawka_core --lib common::cache::legacy_index::tests
       - run: cargo test --locked -p czkawka_core --lib common::cache::segmented::tests
       - run: cargo test --locked -p czkawka_core --lib common::cache::tests
       - run: cargo test --locked -p czkawka_core --lib common::cache::cleaning::tests -- --test-threads=1
