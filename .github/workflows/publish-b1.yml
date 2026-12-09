@@ -1,0 +1,42 @@
+name: Publish B1 executable
+
+on:
+  push:
+    branches: [kroket-builds]
+    paths:
+      - '.github/workflows/publish-b1.yml'
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Retrieve verified B1 build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 48246214708 --repo "$GITHUB_REPOSITORY" --name kroket-windows-x64-9c3e8a05f454822f3d491dbcc12b06394a1090db --dir "$RUNNER_TEMP/b1"
+          cd "$RUNNER_TEMP/b1"
+          expected="$(awk 'NR==1 {print $1}' SHA256SUMS.txt)"
+          printf '%s  kroket.exe\n' "$expected" | sha256sum -c -
+          test "$(cat COMMIT.txt)" = "9c3e8a05f454822f3d491dbcc12b06394a1090db"
+          file kroket.exe
+      - name: Publish executable directly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          exe="$RUNNER_TEMP/b1/kroket.exe"
+          if [ "$(stat -c %s "$exe")" -ge 104857600 ]; then
+            gh release create kroket-B1 "$exe" --target 9c3e8a05f454822f3d491dbcc12b06394a1090db --title "kroket B1" --notes "Unmodified Windows x64 baseline build."
+          else
+            cp "$exe" kroket.exe
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f kroket.exe
+            git commit -m "B1: publish Windows executable"
+            git push origin HEAD:kroket-builds
+          fi
