@@ -2,12 +2,16 @@
 //! scan loaders, writers, migration and manual cleaner as one coordinated change.
 //! The format is deliberately simple: a JSON manifest, numbered files, and
 //! length-prefixed bincode records (the existing entry serialization).
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use bincode::Options;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::common::traits::ResultEntry;
+use super::selective::{Selected, LookupStrategy};
 
 const MAGIC: &[u8; 8] = b"KROKET01";
 const FORMAT_VERSION: u32 = 1;
@@ -103,6 +107,44 @@ impl Snapshot {
     pub(crate) fn segment_for_key(&self, key: &str) -> Option<usize> {
         let index = self.manifest.segments.partition_point(|s| s.last_key.as_str() < key);
         self.manifest.segments.get(index).filter(|s| s.first_key.as_str() <= key).map(|_| index)
+    }
+
+    /// Visit each requested segment once, and retain only records matching
+    /// the current scan. Unselected segments are not opened.
+    pub(crate) fn lookup_batch<T: DeserializeOwned + ResultEntry>(
+        &self, requests: &BTreeMap<&str, (u64, u64)>,
+    ) -> Result<Selected<T>, String> {
+        let mut result = Selected::default();
+        let selected: BTreeSet<usize> = requests.keys().filter_map(|key| self.segment_for_key(key)).collect();
+        result.stats.strategy = LookupStrategy::Segments;
+        for index in selected {
+            let segment = &self.manifest.segments[index];
+            let mut previous: Option<String> = None;
+            self.visit_segment::<T>(index, |record| {
+                let key = record.get_path().to_str().ok_or("Invalid UTF-8 cache path")?;
+                if key < segment.first_key.as_str() || key > segment.last_key.as_str()
+                    || previous.as_ref().is_some_and(|last| last.as_str() >= key)
+                    || (previous.is_none() && key != segment.first_key) {
+                    return Err("Segment path keys disagree with manifest".to_string());
+                }
+                previous = Some(key.to_owned());
+                result.stats.records_decoded += 1;
+                if let Some(&(size, modified)) = requests.get(key) {
+                    if record.get_size() == size && record.get_modified_date() == modified {
+                        result.entries.insert(key.to_owned(), record);
+                    } else {
+                        result.stale.insert(key.to_owned());
+                    }
+                }
+                Ok(())
+            })?;
+            if previous.as_deref() != Some(segment.last_key.as_str()) {
+                return Err("Segment last path disagrees with manifest".to_string());
+            }
+            result.stats.segments_read += 1;
+            result.stats.source_bytes += segment.bytes;
+        }
+        Ok(result)
     }
 
     /// Stream one segment, allocating only a single record buffer. Callers must
@@ -343,5 +385,54 @@ mod tests {
         assert!(snapshot.visit_segment(1, |_: Vec<u8>| Ok(())).is_ok());
         fs::write(path, MAGIC).unwrap();
         assert!(snapshot.visit_segment(0, |_: Vec<u8>| Ok(())).is_err());
+    }
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    struct Entry {
+        path: PathBuf,
+        size: u64,
+        modified: u64,
+        hash: Vec<u8>,
+    }
+
+    impl ResultEntry for Entry {
+        fn get_path(&self) -> &Path { &self.path }
+        fn get_size(&self) -> u64 { self.size }
+        fn get_modified_date(&self) -> u64 { self.modified }
+    }
+
+    #[test]
+    fn selective_segments_skip_unrelated_files_and_detect_stale_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let records: Vec<Entry> = (0..60).map(|i| Entry {
+            path: PathBuf::from(format!("D:/files/{i:03}")),
+            size: 100 + i, modified: 200 + i, hash: vec![i as u8; 60],
+        }).collect();
+        let pairs: Vec<_> = records.iter().map(|entry| (entry.path.to_str().unwrap(), entry)).collect();
+        let manifest = write_snapshot(directory.path(), pairs, 400).unwrap();
+        let snapshot = Snapshot::open(directory.path()).unwrap().unwrap();
+        let a = &records[2];
+        let b = &records[3];
+        let c = &records[48];
+        let requests = BTreeMap::from([
+            (a.path.to_str().unwrap(), (a.size, a.modified)),
+            (b.path.to_str().unwrap(), (b.size + 1, b.modified)),
+            (c.path.to_str().unwrap(), (c.size, c.modified)),
+            ("Z:/missing", (0, 0)),
+        ]);
+        let wanted: BTreeSet<_> = requests.keys().filter_map(|key| snapshot.segment_for_key(key)).collect();
+        let unrelated = (0..manifest.segments.len()).find(|i| !wanted.contains(i)).unwrap();
+        let unrelated_file = segment_path(&directory.path().join(&manifest.generation), unrelated);
+        fs::remove_file(unrelated_file).unwrap();
+        let selected = snapshot.lookup_batch::<Entry>(&requests).unwrap();
+        assert_eq!(selected.entries.len(), 2);
+        assert_eq!(&selected.entries[a.path.to_str().unwrap()], a);
+        assert_eq!(&selected.entries[c.path.to_str().unwrap()], c);
+        assert!(selected.stale.contains(b.path.to_str().unwrap()));
+        assert_eq!(selected.stats.segments_read, wanted.len() as u64);
+        assert!(selected.stats.source_bytes < manifest.segments.iter().map(|s| s.bytes).sum());
+        let needed = *wanted.iter().next().unwrap();
+        fs::remove_file(segment_path(&directory.path().join(&manifest.generation), needed)).unwrap();
+        assert!(snapshot.lookup_batch::<Entry>(&requests).is_err());
     }
 }

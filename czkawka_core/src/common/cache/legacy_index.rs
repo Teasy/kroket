@@ -3,6 +3,7 @@
 //! a fixed-width sorted table and a UTF-8 key area; lookup need not load either
 //! the complete source cache or the complete index into RAM.
 use std::fs::File;
+use std::collections::BTreeMap;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -11,6 +12,7 @@ use bincode::Options;
 use serde::de::DeserializeOwned;
 
 use crate::common::traits::ResultEntry;
+use super::selective::{Selected, LookupStrategy};
 
 const MAGIC: &[u8; 8] = b"KROKIDX1";
 const HEADER_BYTES: u64 = 76;
@@ -19,6 +21,7 @@ const SAMPLE_BYTES: u64 = 64 * 1024;
 const MAX_KEY_BYTES: u64 = 256 * 1024;
 const MAX_RECORD_BYTES: u64 = 1024 * 1024 * 1024;
 const BUFFER_BYTES: usize = 256 * 1024;
+const INDEX_PAGE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SourceStamp {
@@ -227,10 +230,11 @@ pub(crate) fn build_index<T: DeserializeOwned + ResultEntry>(
 }
 
 /// Open a validated sidecar and keep its source handle open for indexed reads.
-/// Only the header is resident. A6 will add batched lookup in source-offset order.
+/// Only the header and two small index pages are resident.
 pub(crate) struct LegacyIndex {
     index: File,
     source: File,
+    source_path: PathBuf,
     header: Header,
 }
 
@@ -250,46 +254,147 @@ impl LegacyIndex {
         if SourceStamp::read(&mut input)? != header.source {
             return Err(invalid("Legacy index is stale; rebuild required"));
         }
-        Ok(Some(Self { index, source: input, header }))
+        Ok(Some(Self { index, source: input, source_path: source.to_path_buf(), header }))
     }
 
     pub(crate) fn count(&self) -> u64 {
         self.header.count
     }
 
-    pub(crate) fn lookup(&mut self, key: &str) -> io::Result<Option<RecordLocation>> {
-        let mut low = 0;
+    fn read_index_entry(
+        &mut self, index: u64, pages: &mut IndexPages, key: &mut Vec<u8>,
+    ) -> io::Result<RecordLocation> {
+        if index >= self.header.count {
+            return Err(invalid("Invalid index row"));
+        }
+        let file_bytes = add(self.header.key_start()?, self.header.key_bytes)?;
+        let mut entry = [0_u8; ENTRY_BYTES as usize];
+        pages.table.read(&mut self.index, file_bytes, add(HEADER_BYTES, multiply(index, ENTRY_BYTES)?)?, &mut entry)?;
+        let mut reader = &entry[..];
+        let location = RecordLocation {
+            offset: read_u64(&mut reader)?,
+            length: read_u64(&mut reader)?,
+            size: read_u64(&mut reader)?,
+            modified: read_u64(&mut reader)?,
+        };
+        let key_offset = read_u64(&mut reader)?;
+        let key_length = read_u32(&mut reader)? as u64;
+        if key_length == 0 || key_length > MAX_KEY_BYTES || add(key_offset, key_length)? > self.header.key_bytes
+            || location.length == 0 || location.length > MAX_RECORD_BYTES
+            || add(location.offset, location.length)? > self.header.source.bytes {
+            return Err(invalid("Invalid legacy index entry"));
+        }
+        key.resize(key_length as usize, 0);
+        pages.keys.read(&mut self.index, file_bytes, add(self.header.key_start()?, key_offset)?, key)?;
+        Ok(location)
+    }
+
+    fn lower_bound(&mut self, key: &str, mut low: u64, pages: &mut IndexPages, scratch: &mut Vec<u8>) -> io::Result<u64> {
         let mut high = self.header.count;
-        let mut key_buffer = Vec::new();
         while low < high {
             let mid = low + (high - low) / 2;
-            self.index.seek(SeekFrom::Start(add(HEADER_BYTES, multiply(mid, ENTRY_BYTES)?)?))?;
-            let mut entry = [0_u8; ENTRY_BYTES as usize];
-            self.index.read_exact(&mut entry)?;
-            let mut reader = &entry[..];
-            let location = RecordLocation {
-                offset: read_u64(&mut reader)?,
-                length: read_u64(&mut reader)?,
-                size: read_u64(&mut reader)?,
-                modified: read_u64(&mut reader)?,
-            };
-            let key_offset = read_u64(&mut reader)?;
-            let key_length = read_u32(&mut reader)? as u64;
-            if key_length == 0 || key_length > MAX_KEY_BYTES || add(key_offset, key_length)? > self.header.key_bytes
-                || location.length == 0 || location.length > MAX_RECORD_BYTES
-                || add(location.offset, location.length)? > self.header.source.bytes {
-                return Err(invalid("Invalid legacy index entry"));
-            }
-            self.index.seek(SeekFrom::Start(add(self.header.key_start()?, key_offset)?))?;
-            key_buffer.resize(key_length as usize, 0);
-            self.index.read_exact(&mut key_buffer)?;
-            match key_buffer.as_slice().cmp(key.as_bytes()) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => return Ok(Some(location)),
+            self.read_index_entry(mid, pages, scratch)?;
+            if scratch.as_slice() < key.as_bytes() {
+                low = mid + 1;
+            } else {
+                high = mid;
             }
         }
-        Ok(None)
+        Ok(low)
+    }
+
+    pub(crate) fn lookup(&mut self, key: &str) -> io::Result<Option<RecordLocation>> {
+        let mut pages = IndexPages::default();
+        let mut scratch = Vec::new();
+        let index = self.lower_bound(key, 0, &mut pages, &mut scratch)?;
+        if index == self.header.count {
+            return Ok(None);
+        }
+        let location = self.read_index_entry(index, &mut pages, &mut scratch)?;
+        Ok((scratch == key.as_bytes()).then_some(location))
+    }
+
+    /// Requests are unique, sorted paths and their freshly collected (size, mtime).
+    /// Sparse requests use binary search; dense requests merge against the ordered
+    /// index. Both share two bounded pages, never a full resident index.
+    /// Source reads are sorted by physical offsets and use a single buffered reader.
+    pub(crate) fn lookup_batch<T: DeserializeOwned + ResultEntry>(
+        &mut self, requests: &BTreeMap<&str, (u64, u64)>,
+    ) -> io::Result<Selected<T>> {
+        let mut result = Selected::default();
+        if requests.is_empty() || self.header.count == 0 {
+            return Ok(result);
+        }
+        let mut pages = IndexPages::default();
+        let mut scratch = Vec::new();
+        let mut matches = Vec::new();
+        // Heuristic only; A9 will benchmark the crossover. Dense scans avoid
+        // a binary search for each file. Widely separated sparse queries seek.
+        let dense = requests.len() as u64 >= self.header.count.div_ceil(64);
+        result.stats.strategy = if dense { LookupStrategy::Merge } else { LookupStrategy::Binary };
+        let mut row = 0;
+        let mut current: Option<RecordLocation> = None;
+        for (&key, &(size, modified)) in requests {
+            if dense {
+                if current.is_none() && row == 0 {
+                    row = self.lower_bound(key, 0, &mut pages, &mut scratch)?;
+                }
+                while row < self.header.count {
+                    if current.is_none() {
+                        current = Some(self.read_index_entry(row, &mut pages, &mut scratch)?);
+                    }
+                    if scratch.as_slice() >= key.as_bytes() {
+                        break;
+                    }
+                    row += 1;
+                    current = None;
+                }
+            } else {
+                row = self.lower_bound(key, row, &mut pages, &mut scratch)?;
+                current = if row < self.header.count {
+                    Some(self.read_index_entry(row, &mut pages, &mut scratch)?)
+                } else { None };
+            }
+            if let Some(location) = current.as_ref().filter(|_| scratch == key.as_bytes()) {
+                if location.size == size && location.modified == modified {
+                    matches.push((key, location.clone()));
+                } else {
+                    result.stale.insert(key.to_owned());
+                }
+                row += 1;
+                current = None;
+            }
+            if row >= self.header.count {
+                break;
+            }
+        }
+        result.stats.index_bytes = pages.table.bytes_read + pages.keys.bytes_read;
+        matches.sort_unstable_by_key(|(_, location)| location.offset);
+        {
+            let mut reader = BufReader::with_capacity(BUFFER_BYTES, &mut self.source);
+            let mut position = reader.stream_position()?;
+            for (key, location) in matches {
+                if location.offset < position || location.offset - position > BUFFER_BYTES as u64 {
+                    reader.seek(SeekFrom::Start(location.offset))?;
+                } else {
+                    reader.seek_relative((location.offset - position) as i64)?;
+                }
+                let mut bounded = CountReader { inner: (&mut reader).take(location.length), position: 0 };
+                let record: T = decode(&mut bounded)?;
+                validate_record(key, &location, &record, bounded.position)?;
+                position = add(location.offset, location.length)?;
+                result.stats.source_bytes += location.length;
+                result.stats.records_decoded += 1;
+                result.entries.insert(key.to_owned(), record);
+            }
+        }
+        // Detect ordinary concurrent writes/replacements before returning hits.
+        // Integration must also prevent concurrent cache writers.
+        if SourceStamp::read(&mut self.source)? != self.header.source
+            || SourceStamp::read(&mut File::open(&self.source_path)?)? != self.header.source {
+            return Err(invalid("Legacy cache changed during selective read"));
+        }
+        Ok(result)
     }
 
     /// Exact record retrieval validates the length and entry identity before reuse.
@@ -300,12 +405,54 @@ impl LegacyIndex {
         self.source.seek(SeekFrom::Start(location.offset))?;
         let mut reader = CountReader { inner: (&mut self.source).take(location.length), position: 0 };
         let record: T = decode(&mut reader)?;
-        if reader.position != location.length || record.get_path().to_str() != Some(key)
-            || record.get_size() != location.size || record.get_modified_date() != location.modified {
-            return Err(invalid("Legacy index record mismatch"));
-        }
+        validate_record(key, location, &record, reader.position)?;
         Ok(record)
     }
+}
+
+fn validate_record<T: ResultEntry>(key: &str, location: &RecordLocation, record: &T, consumed: u64) -> io::Result<()> {
+    if consumed != location.length || record.get_path().to_str() != Some(key)
+        || record.get_size() != location.size || record.get_modified_date() != location.modified {
+        return Err(invalid("Legacy index record mismatch"));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct IndexPage {
+    start: u64,
+    data: Vec<u8>,
+    bytes_read: u64,
+}
+
+impl IndexPage {
+    fn read(&mut self, file: &mut File, file_bytes: u64, mut offset: u64, mut out: &mut [u8]) -> io::Result<()> {
+        if add(offset, out.len() as u64)? > file_bytes {
+            return Err(invalid("Index read exceeds file length"));
+        }
+        while !out.is_empty() {
+            let page_start = offset / INDEX_PAGE_BYTES * INDEX_PAGE_BYTES;
+            if self.data.is_empty() || self.start != page_start {
+                self.start = page_start;
+                self.data.resize((file_bytes - page_start).min(INDEX_PAGE_BYTES) as usize, 0);
+                file.seek(SeekFrom::Start(page_start))?;
+                file.read_exact(&mut self.data)?;
+                self.bytes_read += self.data.len() as u64;
+            }
+            let within = (offset - self.start) as usize;
+            let count = out.len().min(self.data.len() - within);
+            out[..count].copy_from_slice(&self.data[within..within + count]);
+            out = &mut out[count..];
+            offset += count as u64;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct IndexPages {
+    table: IndexPage,
+    keys: IndexPage,
 }
 
 #[cfg(test)]
@@ -419,5 +566,72 @@ mod tests {
         let mut index = LegacyIndex::open(&source).unwrap().unwrap();
         let location = index.lookup(records[0].path.to_str().unwrap()).unwrap().unwrap();
         assert!(index.read_record::<Entry>(records[1].path.to_str().unwrap(), &location).is_err());
+    }
+
+    #[test]
+    fn sparse_batch_matches_full_decode_and_rejects_changed_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("cache.bin");
+        let records = entries();
+        write_source(&source, &records);
+        build_index::<Entry>(&source, |_| true).unwrap();
+        let full: Vec<Entry> = decode(&mut BufReader::new(File::open(&source).unwrap())).unwrap();
+        let mut requests = BTreeMap::new();
+        for i in [0, 174, 349] {
+            let entry = &full[i];
+            requests.insert(entry.path.to_str().unwrap(), (entry.size, entry.modified));
+        }
+        let changed = &full[175];
+        requests.insert(changed.path.to_str().unwrap(), (changed.size + 1, changed.modified));
+        requests.insert("D:/missing", (0, 0));
+        let mut index = LegacyIndex::open(&source).unwrap().unwrap();
+        let result = index.lookup_batch::<Entry>(&requests).unwrap();
+        assert_eq!(result.stats.strategy, LookupStrategy::Binary);
+        assert_eq!(result.entries.len(), 3);
+        assert_eq!(result.stale.len(), 1);
+        assert!(result.stale.contains(changed.path.to_str().unwrap()));
+        assert_eq!(result.stats.records_decoded, 3);
+        assert!(result.stats.source_bytes < std::fs::metadata(&source).unwrap().len());
+        for i in [0, 174, 349] {
+            let entry = &full[i];
+            assert_eq!(&result.entries[entry.path.to_str().unwrap()], entry);
+        }
+    }
+
+    #[test]
+    fn dense_batch_crosses_index_pages_and_matches_full_decode() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("cache.bin");
+        let records: Vec<Entry> = (0..5000).map(|i| Entry {
+            path: PathBuf::from(format!("D:/media/folder/{i:06}.jpg")),
+            size: i + 20, modified: i + 1000, hash: vec![i as u8; 40],
+        }).collect();
+        write_source(&source, &records);
+        build_index::<Entry>(&source, |_| true).unwrap();
+        let requests: BTreeMap<_, _> = records.iter().skip(200).step_by(3)
+            .map(|entry| (entry.path.to_str().unwrap(), (entry.size, entry.modified))).collect();
+        let mut index = LegacyIndex::open(&source).unwrap().unwrap();
+        let result = index.lookup_batch::<Entry>(&requests).unwrap();
+        assert_eq!(result.stats.strategy, LookupStrategy::Merge);
+        assert_eq!(result.entries.len(), requests.len());
+        assert_eq!(result.stats.records_decoded, requests.len() as u64);
+        for entry in records.iter().skip(200).step_by(3) {
+            assert_eq!(&result.entries[entry.path.to_str().unwrap()], entry);
+        }
+        assert!(result.stats.index_bytes < std::fs::metadata(index_path(&source).unwrap()).unwrap().len() * 2);
+    }
+
+    #[test]
+    fn selective_read_rejects_source_modified_after_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("cache.bin");
+        let mut records = entries();
+        write_source(&source, &records);
+        build_index::<Entry>(&source, |_| true).unwrap();
+        let mut index = LegacyIndex::open(&source).unwrap().unwrap();
+        records[100].hash.push(12);
+        write_source(&source, &records);
+        let requests = BTreeMap::from([(records[0].path.to_str().unwrap(), (records[0].size, records[0].modified))]);
+        assert!(index.lookup_batch::<Entry>(&requests).is_err());
     }
 }

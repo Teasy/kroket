@@ -3,6 +3,8 @@
 mod cleaning;
 #[allow(dead_code, reason = "Legacy index integration begins in A6")]
 mod legacy_index;
+#[allow(dead_code, reason = "Selective lookup contract is integrated in A7")]
+mod selective;
 #[allow(dead_code, reason = "Storage engine will be integrated with scan and maintenance in A5")]
 mod segmented;
 
