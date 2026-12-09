@@ -12,6 +12,55 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-release:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[verify-release]')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify tag reservation and draft publication
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="kroket-ci-probe-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # Refuse to touch any pre-existing tag or release.
+          test -z "$(git ls-remote --refs origin "refs/tags/$tag")"
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' > /tmp/kroket-probe-draft; then
+              if grep -qx true /tmp/kroket-probe-draft; then
+                gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes || status=1
+              else
+                echo "::error::Unexpected non-draft release; refusing deletion."
+                exit 1
+              fi
+            fi
+            if [ -n "$(git ls-remote --refs origin "refs/tags/$tag")" ]; then
+              git push origin ":refs/tags/$tag" || status=1
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          bash scripts/kroket-reserve-tag.sh "$tag"
+          printf 'kroket CI permission probe: %s\n' "$GITHUB_SHA" > probe.txt
+          gh release create "$tag" --verify-tag --draft --repo "$GITHUB_REPOSITORY" --title "Temporary CI permission probe" --notes "Disposable draft; no executable." probe.txt
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,assets | jq -e --arg tag "$tag" '.isDraft and .tagName == $tag and ([.assets[].name] == ["probe.txt"])'
+          echo "Verified: draft release and asset uploaded against existing tag."
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+          git push origin ":refs/tags/$tag"
+          test -z "$(git ls-remote --refs origin "refs/tags/$tag")"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Probe release still exists."
+            exit 1
+          fi
+          trap - EXIT
+          echo "Verified: temporary draft release and tag removed."
+
   reserve-release-tag:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build-exe]')
     runs-on: ubuntu-latest
@@ -26,28 +75,11 @@ jobs:
           version="$(cat krokiet/kroket-version.txt)"
           [[ "$version" =~ ^A[0-9]+$ ]]
           tag="kroket-$version"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          existing="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")"
-          if [ -z "$existing" ]; then
-            # Reserve the tag before the long compilation, while this commit
-            # is still the development branch tip. Never move an existing tag.
-            head="$(git ls-remote --refs origin refs/heads/kroket-dev | cut -f1)"
-            test "$head" = "$GITHUB_SHA" || {
-              echo "::error::Branch advanced before tag reservation; create the exact release tag using an authorized Git client."
-              exit 1
-            }
-            git tag "$tag" "$GITHUB_SHA"
-            git push origin "refs/tags/$tag:refs/tags/$tag"
-          fi
-          refs="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")"
-          actual="$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag" '$2 == ref {sha=$1} $2 == ref "^{}" {peeled=$1} END {print peeled ? peeled : sha}')"
-          test "$actual" = "$GITHUB_SHA" || {
-            echo "::error::Release tag does not point to the build commit; refusing to move it."
-            exit 1
-          }
+          bash scripts/kroket-reserve-tag.sh "$tag"
 
   windows-x64:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build-exe]')
+    needs: reserve-release-tag
+    if: always() && !cancelled() && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build-exe]'))
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v6
