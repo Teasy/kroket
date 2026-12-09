@@ -1,0 +1,25 @@
+name: Label baseline A1
+on:
+  push:
+    branches: [kroket-builds]
+    paths:
+      - '.github/workflows/label-a1.yml'
+permissions:
+  contents: write
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rename existing release and executable without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=9c3e8a05f454822f3d491dbcc12b06394a1090db
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/kroket-A1" >/dev/null 2>&1; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/kroket-A1 -f sha="$sha"
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/kroket-A1" --jq .object.sha)" = "$sha"
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/854362964" -f name=kroket-a1.exe
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/474847087" -f tag_name=kroket-A1 -f name="kroket A1" -f body="A1: unmodified Krokiet 12.0.2 Windows x64 baseline. Previously labeled B1; executable unchanged."
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/kroket-A1" --jq '.assets[] | {name, size, digest, browser_download_url}'
