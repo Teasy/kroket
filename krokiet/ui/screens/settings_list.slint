@@ -570,13 +570,9 @@ export component SettingsList inherits VerticalLayout {
                 model <=> Settings.ignore_other_filesystems;
             }
 
-            CheckBoxComponent {
-                name <=> Translations.settings_delete_outdated_cache_entries_text;
-                model <=> Settings.delete_outdated_cache_entries;
-            }
-
-            HintText {
-                hint_text <=> Translations.settings_delete_outdated_cache_entries_hint_text;
+            Button {
+                text <=> Translations.settings_clean_cache_button_text;
+                clicked => { root.show_clean_cache_popup(); }
             }
 
             CheckBoxComponent {

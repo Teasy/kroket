@@ -12,9 +12,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::common::cache::{
-    CACHE_BROKEN_FILES_VERSION, CACHE_CLEANING_INTERVAL_SECONDS, CACHE_DUPLICATE_PREHASH_VERSION, CACHE_DUPLICATE_VERSION, CACHE_IMAGE_VERSION, CACHE_VERSION,
+    CACHE_BROKEN_FILES_VERSION, CACHE_DUPLICATE_PREHASH_VERSION, CACHE_DUPLICATE_VERSION, CACHE_IMAGE_VERSION, CACHE_VERSION,
     CACHE_VIDEO_OPTIMIZE_VERSION, CACHE_VIDEO_VERSION, CLEANING_TIMESTAMPS_FILE, MEMORY_LIMIT,
 };
+#[cfg(test)]
+use crate::common::cache::CACHE_CLEANING_INTERVAL_SECONDS;
 use crate::common::config_cache_path::get_config_cache_path;
 use crate::common::traits::ResultEntry;
 use crate::tools::broken_files::BrokenEntry;
@@ -61,6 +63,7 @@ fn get_timestamps_file_path() -> Option<std::path::PathBuf> {
     get_config_cache_path().map(|config| config.cache_folder.join(CLEANING_TIMESTAMPS_FILE))
 }
 
+#[cfg(test)]
 pub(crate) fn should_clean_cache(cache_file_name: &str) -> bool {
     let Some(timestamps_file) = get_timestamps_file_path() else {
         return true;
@@ -297,6 +300,11 @@ pub fn clean_all_cache_files(stop_flag: &Arc<AtomicBool>, cache_progress_sender:
     Ok(stats)
 }
 
+fn confirmed_missing_file(path: &Path, error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        && path.parent().is_some_and(|parent| fs::read_dir(parent).is_ok())
+}
+
 fn clean_cache_file_typed<T>(
     cache_path: &Path,
     stop_flag: &Arc<AtomicBool>,
@@ -329,8 +337,15 @@ where
 
             checked_entries_clone.fetch_add(1, Ordering::Relaxed);
 
-            let Ok(metadata) = fs::metadata(cached_entry.get_path()) else {
-                return Some(None);
+            let metadata = match fs::metadata(cached_entry.get_path()) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    // Preserve missing directories, disconnected drives, permission and I/O failures.
+                    if confirmed_missing_file(cached_entry.get_path(), &error) {
+                        return Some(None);
+                    }
+                    return Some(Some(cached_entry));
+                }
             };
             if metadata.len() != cached_entry.get_size() {
                 return Some(None);
@@ -520,6 +535,28 @@ mod tests {
         let cleaned_entries: Vec<TestCacheEntry> = options.deserialize_from(reader).unwrap();
         assert_eq!(cleaned_entries.len(), 1);
         assert_eq!(cleaned_entries[0].path, valid_path);
+    }
+
+    #[test]
+    fn test_a3_manual_clean_preserves_unavailable_paths() {
+        let (cache_dir, _) = setup_test_env();
+        let data = TempDir::new().unwrap();
+        let offline_path = data.path().join("missing_directory").join("file.txt");
+        let deleted_path = data.path().join("deleted.txt");
+        let entries = vec![
+            TestCacheEntry { path: offline_path.clone(), size: 100, modified_date: 10, data: "keep".to_string() },
+            TestCacheEntry { path: deleted_path, size: 100, modified_date: 10, data: "remove".to_string() },
+        ];
+        let cache_path = create_cache_file(&cache_dir, "test_a3_unavailable.bin", &entries);
+        let stop = Arc::new(AtomicBool::new(false));
+        let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let all = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_, remaining, _, _) = clean_cache_file_typed::<TestCacheEntry>(&cache_path, &stop, &checked, &all).unwrap().unwrap();
+        assert_eq!(remaining, 1);
+        let cleaned: Vec<TestCacheEntry> = bincode::DefaultOptions::new().with_limit(MEMORY_LIMIT)
+            .deserialize_from(BufReader::new(fs::File::open(cache_path).unwrap())).unwrap();
+        assert_eq!(cleaned[0].path, offline_path);
+        assert!(!confirmed_missing_file(&data.path().join("inaccessible"), &std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
     }
 
     #[test]

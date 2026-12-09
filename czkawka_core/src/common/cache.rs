@@ -13,11 +13,10 @@ use fun_time::fun_time;
 use humansize::{BINARY, format_size};
 use indexmap::IndexMap;
 use log::{debug, error};
+#[cfg(test)]
 use once_cell::sync::Lazy;
-use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
-use crate::common::cache::cleaning::{should_clean_cache, update_cleaning_timestamp};
 use crate::common::config_cache_path::open_cache_folder;
 use crate::common::tool_data::CommonData;
 use crate::common::traits::ResultEntry;
@@ -35,6 +34,7 @@ pub(crate) const CACHE_VIDEO_OPTIMIZE_VERSION: u8 = 130;
 const MEMORY_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
 const CLEANING_TIMESTAMPS_FILE: &str = "cleaning_timestamps.json";
 
+#[cfg(test)]
 static CACHE_CLEANING_INTERVAL_SECONDS: Lazy<u64> = Lazy::new(|| {
     option_env!("CZKAWKA_CACHE_CLEANING_INTERVAL_SECONDS")
         .and_then(|s| s.parse::<u64>().ok())
@@ -197,7 +197,7 @@ where
 }
 
 #[fun_time(message = "load_cache_from_file_generalized", level = "debug")]
-fn load_cache_from_file_generalized<T, F>(cache_file_name: &str, delete_outdated_cache: bool, check_func: F) -> (Messages, Option<Vec<T>>)
+fn load_cache_from_file_generalized<T, F>(cache_file_name: &str, _delete_outdated_cache: bool, check_func: F) -> (Messages, Option<Vec<T>>)
 where
     for<'a> T: Deserialize<'a> + ResultEntry + Sized + Send + Sync + Clone,
     F: Fn(&T) -> bool + Send + Sync,
@@ -239,39 +239,12 @@ where
             };
         }
 
-        let should_clean = should_clean_cache(cache_file_name);
-        debug!(
-            "Starting removing outdated cache entries (removing non existent files from cache - {delete_outdated_cache}, should_clean - {should_clean}, entries number - {})",
-            vec_loaded_entries.len()
-        );
+        // Normal scans only invalidate records whose metadata was collected for this scan.
+        // Keep unrelated (including disconnected) paths without touching the filesystem.
+        // The legacy delete_outdated_cache argument is retained for API compatibility.
         let initial_number_of_entries = vec_loaded_entries.len();
-        let deleting_start_time = std::time::Instant::now();
-
-        let effective_delete_outdated = delete_outdated_cache && should_clean;
-
-        // Retain in place: parallel metadata checks need only a compact decision vector,
-        // rather than a second Vec<T> containing every surviving cache record.
-        if effective_delete_outdated {
-            let keep: Vec<bool> = vec_loaded_entries
-                .par_iter()
-                .map(|entry| check_func(entry) && entry.get_path().exists())
-                .collect();
-            let mut decisions = keep.into_iter();
-            vec_loaded_entries.retain(|_| decisions.next().expect("one decision per cache entry"));
-        } else {
-            vec_loaded_entries.retain(|entry| check_func(entry));
-        }
-
-        if effective_delete_outdated {
-            update_cleaning_timestamp(cache_file_name);
-        }
-
-        debug!(
-            "Completed removing outdated cache entries, removed {} out of all {} entries in {:?}",
-            initial_number_of_entries - vec_loaded_entries.len(),
-            initial_number_of_entries,
-            deleting_start_time.elapsed()
-        );
+        vec_loaded_entries.retain(|entry| check_func(entry));
+        debug!("Invalidated {} changed scan records; global cleaning is manual only", initial_number_of_entries - vec_loaded_entries.len());
 
         text_messages.messages.push(flc!("core_properly_loaded_cache_entries", count = vec_loaded_entries.len()));
 
@@ -610,6 +583,24 @@ mod tests {
         assert!(messages.warnings.is_empty());
         let loaded = loaded.expect("cache should load");
         assert_eq!(loaded.get(&100).unwrap(), &vec![original[0].clone(), original[2].clone()]);
+    }
+
+    #[test]
+    fn test_a3_legacy_cleanup_flag_does_not_remove_unavailable_entries() {
+        setup_cache_path();
+        let data = TempDir::new().unwrap();
+        let missing = data.path().join("offline").join("file.txt");
+        let path = missing.to_string_lossy().into_owned();
+        let record = TestEntry::new(&path, 100, 10, 42);
+        let cache = BTreeMap::from([(path.clone(), record.clone())]);
+        let cache_name = format!("test_a3_manual_only_{}", std::process::id());
+        assert!(save_cache_to_file_generalized(&cache_name, &cache, false, 0).warnings.is_empty());
+        let (messages, loaded) = load_cache_from_file_generalized_by_path::<TestEntry>(&cache_name, true, &BTreeMap::new());
+        assert!(messages.warnings.is_empty());
+        assert_eq!(loaded.unwrap().get(&path), Some(&record));
+        let (messages, loaded) = load_cache_from_file_generalized_by_size::<TestEntry>(&cache_name, true, &BTreeMap::new());
+        assert!(messages.warnings.is_empty());
+        assert_eq!(loaded.unwrap().get(&100), Some(&vec![record]));
     }
 
     #[test]

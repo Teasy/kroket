@@ -170,16 +170,17 @@ impl Directories {
             kk.retain(|id| !self.excluded_directories.iter().any(|ed| id.starts_with(ed)));
         }
 
-        // Remove included files inside included directories
-        {
-            let kk = &mut self.included_files;
-            kk.retain(|id| !self.included_directories.iter().any(|ed| id.starts_with(ed)));
-        }
+        // Only remove files that will actually be visited by directory traversal.
+        self.included_files.retain(|id| {
+            !self.included_directories.iter().any(|dir| {
+                if recursive_search { id.starts_with(dir) } else { id.parent() == Some(dir.as_path()) }
+            })
+        });
 
         // Also check if files are not excluded directly
         {
             let kk = &mut self.included_files;
-            kk.retain(|id| !self.excluded_directories.iter().any(|ed| id == ed));
+            kk.retain(|id| !self.excluded_files.iter().any(|ed| id == ed));
         }
 
         // Remove non existed directories and files
@@ -402,6 +403,31 @@ mod tests {
         assert_eq!(d.excluded_files, Vec::<PathBuf>::new());
         assert_eq!(d.reference_directories, vec![PathBuf::from("/a/sub")]);
         assert_eq!(d.reference_files, vec![PathBuf::from("/a/included_file.txt")]);
+    }
+
+    #[test]
+    fn test_a3_nonrecursive_explicit_nested_file() {
+        let base = PathBuf::from("/base");
+        let direct = base.join("direct.txt");
+        let nested = base.join("sub").join("nested.txt");
+        let mut d = Directories::new();
+        d.included_directories.push(base.clone());
+        d.included_files.extend([direct.clone(), nested.clone()]);
+        d.original_included_paths.extend([base, direct, nested.clone()]);
+        d.optimize_directories(false, true).unwrap();
+        assert_eq!(d.included_files, vec![nested]);
+    }
+
+    #[test]
+    fn test_a3_explicit_file_exclusion() {
+        let keep = PathBuf::from("/base/keep.txt");
+        let excluded = PathBuf::from("/base/excluded.txt");
+        let mut d = Directories::new();
+        d.included_files.extend([keep.clone(), excluded.clone()]);
+        d.original_included_paths.extend([keep.clone(), excluded.clone()]);
+        d.excluded_files.push(excluded);
+        d.optimize_directories(false, true).unwrap();
+        assert_eq!(d.included_files, vec![keep]);
     }
 
     #[test]

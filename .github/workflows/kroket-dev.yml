@@ -71,6 +71,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-kroket-test-1.94.1-${{ hashFiles('Cargo.lock') }}-
       - run: cargo test --locked -p czkawka_core --lib common::cache::tests
+      - run: cargo test --locked -p czkawka_core --lib common::cache::cleaning::tests -- --test-threads=1
+      - run: cargo test --locked -p czkawka_core --lib common::directories::tests
       - run: cargo test --locked -p czkawka_core --lib tools::duplicate::tests
 
   publish:
@@ -91,4 +93,4 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           test "$(cat COMMIT.txt)" = "$GITHUB_SHA"
           version="$(cat VERSION.txt)"
-          gh release create "kroket-$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "kroket $version" --notes "Windows x64. Source commit: $GITHUB_SHA. Software renderer default; see commit for changes." kroket.exe SHA256SUMS.txt COMMIT.txt VERSION.txt
+          gh release create "kroket-$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "kroket $version" --notes "Windows x64. Source commit: $GITHUB_SHA. OpenGL default, software fallback; see commit for changes." kroket.exe SHA256SUMS.txt COMMIT.txt VERSION.txt
