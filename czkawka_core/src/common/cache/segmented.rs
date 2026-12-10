@@ -42,6 +42,8 @@ pub(crate) struct Manifest {
     generation: String,
     pub(crate) segment_limit: u64,
     pub(crate) segments: Vec<Segment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checksum: Option<u32>,
 }
 
 pub(crate) struct Snapshot {
@@ -99,7 +101,18 @@ fn valid_generation(name: &str) -> bool {
     name.starts_with("gen-") && name.len() > 4 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+fn manifest_checksum(manifest: &Manifest) -> Result<u32, String> {
+    let mut unsigned = manifest.clone();
+    unsigned.checksum = None;
+    serde_json::to_vec(&unsigned).map(|bytes| crc32fast::hash(&bytes)).map_err(|e| e.to_string())
+}
+
 fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
+    if let Some(expected) = manifest.checksum {
+        if manifest_checksum(manifest)? != expected {
+            return Err("Cache manifest checksum mismatch".to_string());
+        }
+    }
     if manifest.version != FORMAT_VERSION {
         return Err(format!("Unsupported cache format {}", manifest.version));
     }
@@ -153,12 +166,17 @@ impl Snapshot {
     /// Validate every active file before permitting reclamation. No file is
     /// removed if the active manifest or any referenced file is damaged.
     pub(crate) fn validate_files(&self) -> Result<BTreeSet<PathBuf>, String> {
+        self.validate_files_until(&std::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn validate_files_until(&self, stop: &std::sync::atomic::AtomicBool) -> Result<BTreeSet<PathBuf>, String> {
+        use std::sync::atomic::Ordering;
         let mut paths = BTreeSet::new();
         for (index, segment) in self.manifest.segments.iter().enumerate() {
             let path = self.segment_file_path(index)?;
             let parent = path.parent().ok_or("Missing segment directory")?;
-            if !fs::symlink_metadata(parent).map_err(|e| e.to_string())?.file_type().is_dir()
-                || !fs::symlink_metadata(&path).map_err(|e| e.to_string())?.file_type().is_file()
+            if !plain_directory(parent)?
+                || !plain_file(&path)?
                 || !paths.insert(path.clone()) {
                 return Err("Invalid or duplicate active segment path".to_string());
             }
@@ -167,6 +185,7 @@ impl Snapshot {
             let mut remaining = segment.bytes;
             let mut buffer = [0_u8; 64 * 1024];
             while remaining != 0 {
+                if stop.load(Ordering::Relaxed) { return Err("Reclamation cancelled during validation".to_string()); }
                 let n = remaining.min(buffer.len() as u64) as usize;
                 file.read_exact(&mut buffer[..n]).map_err(|e| e.to_string())?;
                 checksum.update(&buffer[..n]);
@@ -324,7 +343,7 @@ pub(crate) fn write_snapshot<'a, T: Serialize + 'a>(
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let generation = tempfile::Builder::new().prefix("gen-").tempdir_in(root).map_err(|e| e.to_string())?;
     let name = generation.path().file_name().and_then(|s| s.to_str()).ok_or_else(|| "Invalid generation name".to_string())?.to_owned();
-    let mut manifest = Manifest { version: FORMAT_VERSION, generation: name, segment_limit, segments: Vec::new() };
+    let mut manifest = Manifest { version: FORMAT_VERSION, generation: name, segment_limit, segments: Vec::new(), checksum: None };
     manifest.segments = write_segments(generation.path(), 0, entries, segment_limit)?;
     publish_manifest(root, generation, manifest)
 }
@@ -365,7 +384,8 @@ fn write_segments<'a, T: Serialize + 'a>(
     Ok(segments)
 }
 
-fn publish_manifest(root: &Path, generation: tempfile::TempDir, manifest: Manifest) -> Result<Manifest, String> {
+fn publish_manifest(root: &Path, generation: tempfile::TempDir, mut manifest: Manifest) -> Result<Manifest, String> {
+    manifest.checksum = Some(manifest_checksum(&manifest)?);
     validate_manifest(&manifest)?;
     #[cfg(unix)]
     File::open(generation.path()).and_then(|file| file.sync_all()).map_err(|e| e.to_string())?;
@@ -401,7 +421,7 @@ pub(crate) fn update_snapshot<T: DeserializeOwned + Serialize + ResultEntry>(
         let index = old.manifest.segments.partition_point(|segment| segment.last_key.as_str() < key.as_str());
         groups.entry(index).or_default().insert(key.as_str(), *value);
     }
-    let mut manifest = Manifest { version: FORMAT_VERSION, generation: name.clone(), segment_limit: limit, segments: Vec::new() };
+    let mut manifest = Manifest { version: FORMAT_VERSION, generation: name.clone(), segment_limit: limit, segments: Vec::new(), checksum: None };
     let mut slot = 0;
     for index in 0..=old.manifest.segments.len() {
         if let Some(changes) = groups.remove(&index) {
@@ -465,6 +485,25 @@ pub(crate) fn export_json<T: DeserializeOwned + Serialize>(root: &Path) -> Resul
     Ok(())
 }
 
+fn not_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 { return false; }
+    }
+    !metadata.file_type().is_symlink()
+}
+
+fn plain_directory(path: &Path) -> Result<bool, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    Ok(not_reparse(&metadata) && metadata.file_type().is_dir())
+}
+
+fn plain_file(path: &Path) -> Result<bool, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    Ok(not_reparse(&metadata) && metadata.file_type().is_file())
+}
+
 /// Delete only unreferenced, regular segment files with the exact generated
 /// filename pattern. Caller holds the logical cache lock. Never recurse into
 /// symlinks or delete arbitrary files, legacy cache files, or sidecar indexes.
@@ -472,21 +511,25 @@ pub(crate) fn reclaim_obsolete(
     root: &Path, stop: &std::sync::atomic::AtomicBool,
 ) -> Result<(usize, u64), String> {
     use std::sync::atomic::Ordering;
+    if !plain_directory(root)? { return Err("Cache root is not a plain directory".to_string()); }
     let Some(snapshot) = Snapshot::open(root)? else { return Ok((0, 0)); };
-    let active = snapshot.validate_files()?;
+    if snapshot.manifest.checksum.is_none() {
+        return Err("Unsigned old manifest: refusing reclamation until the store has been verified and updated".to_string());
+    }
+    let active = snapshot.validate_files_until(stop)?;
     let mut removed = 0;
     let mut bytes = 0;
     for item in fs::read_dir(root).map_err(|e| e.to_string())? {
         if stop.load(Ordering::Relaxed) { break; }
         let item = item.map_err(|e| e.to_string())?;
-        if !item.file_type().map_err(|e| e.to_string())?.is_dir()
+        if !plain_directory(&item.path())?
             || !item.file_name().to_str().is_some_and(valid_generation) {
             continue;
         }
         for file in fs::read_dir(item.path()).map_err(|e| e.to_string())? {
             if stop.load(Ordering::Relaxed) { break; }
             let file = file.map_err(|e| e.to_string())?;
-            if !file.file_type().map_err(|e| e.to_string())?.is_file() || active.contains(&file.path()) { continue; }
+            if !plain_file(&file.path())? || active.contains(&file.path()) { continue; }
             let name = file.file_name();
             let valid = name.to_str().and_then(|s| s.strip_prefix("segment-")).and_then(|s| s.strip_suffix(".bin"))
                 .is_some_and(|digits| digits.len() >= 6 && digits.bytes().all(|b| b.is_ascii_digit()));
@@ -707,6 +750,34 @@ mod tests {
         let damaged = segment_path(&temp.path().join(second.generation), 0);
         fs::write(damaged, b"broken").unwrap();
         assert!(reclaim_obsolete(temp.path(), &AtomicBool::new(false)).is_err());
+        assert!(old.is_file());
+    }
+
+    #[test]
+    fn valid_json_manifest_bit_change_blocks_reclamation() {
+        use std::sync::atomic::AtomicBool;
+        let temp = tempfile::tempdir().unwrap();
+        let entries = records();
+        let first = write_records(temp.path(), &entries, 128).unwrap();
+        write_records(temp.path(), &entries, 128).unwrap();
+        let old = segment_path(&temp.path().join(first.generation), 0);
+        let manifest_path = temp.path().join("manifest.json");
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        value["segment_limit"] = serde_json::json!(256);
+        fs::write(&manifest_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(reclaim_obsolete(temp.path(), &AtomicBool::new(false)).is_err());
+        assert!(old.is_file());
+    }
+
+    #[test]
+    fn cancelled_reclamation_keeps_obsolete_generation() {
+        use std::sync::atomic::AtomicBool;
+        let temp = tempfile::tempdir().unwrap();
+        let entries = records();
+        let first = write_records(temp.path(), &entries, 128).unwrap();
+        write_records(temp.path(), &entries, 128).unwrap();
+        let old = segment_path(&temp.path().join(first.generation), 0);
+        assert!(reclaim_obsolete(temp.path(), &AtomicBool::new(true)).is_err());
         assert!(old.is_file());
     }
 }

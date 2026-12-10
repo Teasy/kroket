@@ -14,9 +14,9 @@ use serde::de::DeserializeOwned;
 use crate::common::traits::ResultEntry;
 use super::selective::{Selected, LookupStrategy};
 
-const MAGIC: &[u8; 8] = b"KROKIDX1";
-const HEADER_BYTES: u64 = 76;
-const ENTRY_BYTES: u64 = 44;
+const MAGIC: &[u8; 8] = b"KROKIDX2";
+const HEADER_BYTES: u64 = 80;
+const ENTRY_BYTES: u64 = 52;
 const SAMPLE_BYTES: u64 = 64 * 1024;
 const MAX_KEY_BYTES: u64 = 256 * 1024;
 const MAX_RECORD_BYTES: u64 = 1024 * 1024 * 1024;
@@ -88,6 +88,7 @@ pub(crate) struct RecordLocation {
     pub(crate) length: u64,
     pub(crate) size: u64,
     pub(crate) modified: u64,
+    record_crc: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,28 +108,38 @@ struct Header {
 
 impl Header {
     fn write(&self, writer: &mut impl Write) -> io::Result<()> {
-        writer.write_all(MAGIC)?;
-        writer.write_all(&self.source.bytes.to_le_bytes())?;
-        writer.write_all(&self.source.modified_secs.to_le_bytes())?;
-        writer.write_all(&self.source.modified_nanos.to_le_bytes())?;
-        writer.write_all(&self.source.sample_hash)?;
-        writer.write_all(&self.count.to_le_bytes())?;
-        writer.write_all(&self.key_bytes.to_le_bytes())
+        let mut bytes = Vec::with_capacity(HEADER_BYTES as usize);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&self.source.bytes.to_le_bytes());
+        bytes.extend_from_slice(&self.source.modified_secs.to_le_bytes());
+        bytes.extend_from_slice(&self.source.modified_nanos.to_le_bytes());
+        bytes.extend_from_slice(&self.source.sample_hash);
+        bytes.extend_from_slice(&self.count.to_le_bytes());
+        bytes.extend_from_slice(&self.key_bytes.to_le_bytes());
+        writer.write_all(&bytes)?;
+        writer.write_all(&crc32fast::hash(&bytes).to_le_bytes())
     }
 
     fn read(reader: &mut impl Read) -> io::Result<Self> {
+        let mut header = [0_u8; HEADER_BYTES as usize - 4];
+        reader.read_exact(&mut header)?;
+        let checksum = read_u32(reader)?;
+        if crc32fast::hash(&header) != checksum {
+            return Err(invalid("Legacy index header checksum mismatch; rebuild required"));
+        }
+        let mut reader = &header[..];
         let mut magic = [0; 8];
         reader.read_exact(&mut magic)?;
         if &magic != MAGIC {
             return Err(invalid("Unsupported legacy index format"));
         }
-        let bytes = read_u64(reader)?;
-        let modified_secs = read_u64(reader)?;
-        let modified_nanos = read_u32(reader)?;
+        let bytes = read_u64(&mut reader)?;
+        let modified_secs = read_u64(&mut reader)?;
+        let modified_nanos = read_u32(&mut reader)?;
         let mut sample_hash = [0; 32];
         reader.read_exact(&mut sample_hash)?;
-        let count = read_u64(reader)?;
-        let key_bytes = read_u64(reader)?;
+        let count = read_u64(&mut reader)?;
+        let key_bytes = read_u64(&mut reader)?;
         Ok(Self { source: SourceStamp { bytes, modified_secs, modified_nanos, sample_hash }, count, key_bytes })
     }
 
@@ -140,12 +151,14 @@ impl Header {
 struct CountReader<R> {
     inner: R,
     position: u64,
+    checksum: Option<crc32fast::Hasher>,
 }
 
 impl<R: Read> Read for CountReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let size = self.inner.read(buffer)?;
         self.position += size as u64;
+        if let Some(checksum) = &mut self.checksum { checksum.update(&buffer[..size]); }
         Ok(size)
     }
 }
@@ -167,7 +180,7 @@ pub(crate) fn build_index<T: DeserializeOwned + ResultEntry>(
     let parent = destination.parent().ok_or_else(|| invalid("Missing cache parent"))?;
     let mut input = File::open(source)?;
     let stamp = SourceStamp::read(&mut input)?;
-    let mut reader = CountReader { inner: BufReader::with_capacity(BUFFER_BYTES, input), position: 0 };
+    let mut reader = CountReader { inner: BufReader::with_capacity(BUFFER_BYTES, input), position: 0, checksum: None };
     // bincode's default Vec encoding starts with a variable-length u64 count.
     let count: u64 = decode(&mut reader)?;
     if count > stamp.bytes {
@@ -186,7 +199,9 @@ pub(crate) fn build_index<T: DeserializeOwned + ResultEntry>(
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Indexing cancelled"));
             }
             let offset = reader.position;
+            reader.checksum = Some(crc32fast::Hasher::new());
             let record: T = decode(&mut reader)?;
+            let record_crc = reader.checksum.take().expect("active checksum").finalize();
             let length = reader.position - offset;
             let key = record.get_path().to_str().ok_or_else(|| invalid("Legacy path is not UTF-8"))?;
             if previous.as_ref().is_some_and(|last| last.as_str() >= key) {
@@ -196,10 +211,14 @@ pub(crate) fn build_index<T: DeserializeOwned + ResultEntry>(
             if key_len == 0 || key_len > MAX_KEY_BYTES || length == 0 || add(offset, length)? > stamp.bytes {
                 return Err(invalid("Invalid legacy record or path length"));
             }
-            for number in [offset, length, record.get_size(), record.get_modified_date(), header.key_bytes] {
-                table.write_all(&number.to_le_bytes())?;
+            let mut row = [0_u8; ENTRY_BYTES as usize - 4];
+            for (slot, number) in [offset, length, record.get_size(), record.get_modified_date(), header.key_bytes].into_iter().enumerate() {
+                row[slot * 8..(slot + 1) * 8].copy_from_slice(&number.to_le_bytes());
             }
-            table.write_all(&(key_len as u32).to_le_bytes())?;
+            row[40..44].copy_from_slice(&(key_len as u32).to_le_bytes());
+            row[44..48].copy_from_slice(&record_crc.to_le_bytes());
+            table.write_all(&row)?;
+            table.write_all(&row_crc(i, &row, key.as_bytes()).to_le_bytes())?;
             keys.write_all(key.as_bytes())?;
             header.key_bytes = add(header.key_bytes, key_len)?;
             previous = Some(key.to_owned());
@@ -221,10 +240,22 @@ pub(crate) fn build_index<T: DeserializeOwned + ResultEntry>(
     }
     key_file.seek(SeekFrom::Start(0))?;
     temporary.as_file_mut().seek(SeekFrom::Start(header.key_start()?))?;
-    io::copy(&mut key_file, temporary.as_file_mut())?;
+    let mut buffer = vec![0_u8; BUFFER_BYTES];
+    loop {
+        if !progress(IndexProgress { bytes_read: stamp.bytes, total_bytes: stamp.bytes, records: count, total_records: count }) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Indexing cancelled"));
+        }
+        let n = key_file.read(&mut buffer)?;
+        if n == 0 { break; }
+        temporary.as_file_mut().write_all(&buffer[..n])?;
+    }
     temporary.as_file_mut().seek(SeekFrom::Start(0))?;
     header.write(temporary.as_file_mut())?;
     temporary.as_file().sync_all()?;
+    if !progress(IndexProgress { bytes_read: stamp.bytes, total_bytes: stamp.bytes, records: count, total_records: count }) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Indexing cancelled before publication"));
+    }
+    if SourceStamp::read(&mut File::open(source)?)? != stamp { return Err(invalid("Legacy cache changed before index publication")); }
     temporary.persist(&destination).map_err(|e| e.error)?;
     Ok(count)
 }
@@ -271,14 +302,15 @@ impl LegacyIndex {
         let mut entry = [0_u8; ENTRY_BYTES as usize];
         pages.table.read(&mut self.index, file_bytes, add(HEADER_BYTES, multiply(index, ENTRY_BYTES)?)?, &mut entry)?;
         let mut reader = &entry[..];
-        let location = RecordLocation {
-            offset: read_u64(&mut reader)?,
-            length: read_u64(&mut reader)?,
-            size: read_u64(&mut reader)?,
-            modified: read_u64(&mut reader)?,
-        };
+        let offset = read_u64(&mut reader)?;
+        let length = read_u64(&mut reader)?;
+        let size = read_u64(&mut reader)?;
+        let modified = read_u64(&mut reader)?;
         let key_offset = read_u64(&mut reader)?;
         let key_length = read_u32(&mut reader)? as u64;
+        let record_crc = read_u32(&mut reader)?;
+        let expected_row_crc = read_u32(&mut reader)?;
+        let location = RecordLocation { offset, length, size, modified, record_crc };
         if key_length == 0 || key_length > MAX_KEY_BYTES || add(key_offset, key_length)? > self.header.key_bytes
             || location.length == 0 || location.length > MAX_RECORD_BYTES
             || add(location.offset, location.length)? > self.header.source.bytes {
@@ -286,6 +318,9 @@ impl LegacyIndex {
         }
         key.resize(key_length as usize, 0);
         pages.keys.read(&mut self.index, file_bytes, add(self.header.key_start()?, key_offset)?, key)?;
+        if row_crc(index, &entry[..ENTRY_BYTES as usize - 4], key) != expected_row_crc {
+            return Err(invalid("Legacy index row checksum mismatch"));
+        }
         Ok(location)
     }
 
@@ -379,8 +414,9 @@ impl LegacyIndex {
                 } else {
                     reader.seek_relative((location.offset - position) as i64)?;
                 }
-                let mut bounded = CountReader { inner: (&mut reader).take(location.length), position: 0 };
+                let mut bounded = CountReader { inner: (&mut reader).take(location.length), position: 0, checksum: Some(crc32fast::Hasher::new()) };
                 let record: T = decode(&mut bounded)?;
+                verify_record_crc(&location, bounded.checksum.take().expect("active checksum").finalize())?;
                 validate_record(key, &location, &record, bounded.position)?;
                 position = add(location.offset, location.length)?;
                 result.stats.source_bytes += location.length;
@@ -403,8 +439,9 @@ impl LegacyIndex {
             return Err(invalid("Invalid legacy record range"));
         }
         self.source.seek(SeekFrom::Start(location.offset))?;
-        let mut reader = CountReader { inner: (&mut self.source).take(location.length), position: 0 };
+        let mut reader = CountReader { inner: (&mut self.source).take(location.length), position: 0, checksum: Some(crc32fast::Hasher::new()) };
         let record: T = decode(&mut reader)?;
+        verify_record_crc(location, reader.checksum.take().expect("active checksum").finalize())?;
         validate_record(key, location, &record, reader.position)?;
         Ok(record)
     }
@@ -419,7 +456,7 @@ pub(crate) fn stream_legacy<T: DeserializeOwned + ResultEntry>(
     if requests.is_empty() { return Ok(result); }
     let mut file = File::open(source)?;
     let stamp = SourceStamp::read(&mut file)?;
-    let mut reader = CountReader { inner: BufReader::with_capacity(BUFFER_BYTES, file), position: 0 };
+    let mut reader = CountReader { inner: BufReader::with_capacity(BUFFER_BYTES, file), position: 0, checksum: None };
     let count: u64 = decode(&mut reader)?;
     if count > stamp.bytes { return Err(invalid("Invalid legacy record count")); }
     for _ in 0..count {
@@ -427,8 +464,10 @@ pub(crate) fn stream_legacy<T: DeserializeOwned + ResultEntry>(
         if let Some(key) = entry.get_path().to_str() {
             if let Some(&(size, modified)) = requests.get(key) {
                 if entry.get_size() == size && entry.get_modified_date() == modified {
+                    result.stale.remove(key);
                     result.entries.insert(key.to_owned(), entry);
                 } else {
+                    result.entries.remove(key);
                     result.stale.insert(key.to_owned());
                 }
             }
@@ -442,6 +481,36 @@ pub(crate) fn stream_legacy<T: DeserializeOwned + ResultEntry>(
         return Err(invalid("Legacy cache changed during streaming read"));
     }
     Ok(result)
+}
+
+fn row_crc(row: u64, bytes: &[u8], key: &[u8]) -> u32 {
+    let mut checksum = crc32fast::Hasher::new();
+    checksum.update(&row.to_le_bytes());
+    checksum.update(bytes);
+    checksum.update(key);
+    checksum.finalize()
+}
+
+#[derive(Debug)]
+struct RecordChecksumMismatch;
+
+impl std::fmt::Display for RecordChecksumMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Legacy source record checksum mismatch")
+    }
+}
+
+impl std::error::Error for RecordChecksumMismatch {}
+
+pub(crate) fn source_checksum_failed(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| source.is::<RecordChecksumMismatch>())
+}
+
+fn verify_record_crc(location: &RecordLocation, actual: u32) -> io::Result<()> {
+    if actual != location.record_crc {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, RecordChecksumMismatch));
+    }
+    Ok(())
 }
 
 fn validate_record<T: ResultEntry>(key: &str, location: &RecordLocation, record: &T, consumed: u64) -> io::Result<()> {
@@ -667,5 +736,61 @@ mod tests {
         write_source(&source, &records);
         let requests = BTreeMap::from([(records[0].path.to_str().unwrap(), (records[0].size, records[0].modified))]);
         assert!(index.lookup_batch::<Entry>(&requests).is_err());
+    }
+
+    #[test]
+    fn corrupted_index_row_is_rejected_before_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("cache.bin");
+        let records = entries();
+        write_source(&source, &records);
+        build_index::<Entry>(&source, |_| true).unwrap();
+        let mut file = File::options().read(true).write(true).open(index_path(&source).unwrap()).unwrap();
+        let row = records.len() as u64 / 2;
+        file.seek(SeekFrom::Start(HEADER_BYTES + row * ENTRY_BYTES + 16)).unwrap();
+        let mut byte = [0_u8; 1];
+        file.read_exact(&mut byte).unwrap();
+        file.seek(SeekFrom::Current(-1)).unwrap();
+        file.write_all(&[byte[0] ^ 1]).unwrap();
+        drop(file);
+        let mut index = LegacyIndex::open(&source).unwrap().unwrap();
+        assert!(index.lookup(records[row as usize].path.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn changed_record_payload_detected_even_with_same_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("cache.bin");
+        let records = entries();
+        write_source(&source, &records);
+        build_index::<Entry>(&source, |_| true).unwrap();
+        let mut index = LegacyIndex::open(&source).unwrap().unwrap();
+        let key = records[150].path.to_str().unwrap();
+        let location = index.lookup(key).unwrap().unwrap();
+        let mut file = File::options().read(true).write(true).open(&source).unwrap();
+        file.seek(SeekFrom::Start(location.offset + location.length - 1)).unwrap();
+        let mut byte = [0_u8; 1];
+        file.read_exact(&mut byte).unwrap();
+        file.seek(SeekFrom::Current(-1)).unwrap();
+        file.write_all(&[byte[0] ^ 1]).unwrap();
+        file.sync_all().unwrap();
+        let error = index.read_record::<Entry>(key, &location).unwrap_err();
+        assert!(source_checksum_failed(&error));
+    }
+
+    #[test]
+    fn cancellation_during_final_index_copy_preserves_previous_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("cache.bin");
+        write_source(&source, &entries());
+        build_index::<Entry>(&source, |_| true).unwrap();
+        let old = std::fs::read(index_path(&source).unwrap()).unwrap();
+        let mut final_calls = 0;
+        let result = build_index::<Entry>(&source, |p| {
+            if p.records == p.total_records { final_calls += 1; }
+            final_calls < 2
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(std::fs::read(index_path(&source).unwrap()).unwrap(), old);
     }
 }

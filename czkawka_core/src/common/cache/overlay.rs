@@ -85,6 +85,12 @@ pub(crate) fn load<T: DeserializeOwned + ResultEntry>(
         let indexed = match legacy_index::LegacyIndex::open(source) {
             Ok(Some(mut index)) => match index.lookup_batch::<T>(&missing) {
                 Ok(result) => Some(result),
+                Err(error) if legacy_index::source_checksum_failed(&error) => {
+                    // A verified index row proves a selected source payload no longer
+                    // matches the indexed bytes. Do not trust those bytes via streaming.
+                    warnings.push(format!("Legacy cache record integrity failure; recalculating requested files: {error}"));
+                    return Ok((selected.entries, warnings));
+                }
                 Err(error) => {
                     warnings.push(format!("Legacy index lookup failed, streaming original cache instead: {error}"));
                     None
@@ -215,5 +221,57 @@ mod tests {
         let (hits, _) = load::<Entry>(&source, &requests).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits["D:/new"], first);
+    }
+
+    #[test]
+    fn corrupt_sidecar_falls_back_without_rewriting_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("cache.bin");
+        let old = entry("D:/old", 10, 1, "original");
+        let bytes = bincode::DefaultOptions::new().serialize(&[&old]).unwrap();
+        fs::write(&source, &bytes).unwrap();
+        legacy_index::build_index::<Entry>(&source, |_| true).unwrap();
+        fs::write(source.with_extension("idx"), b"corrupted sidecar").unwrap();
+        let requests = BTreeMap::from([("D:/old", (10, 1))]);
+        let (hits, warnings) = load::<Entry>(&source, &requests).unwrap();
+        assert_eq!(hits["D:/old"], old);
+        assert!(!warnings.is_empty());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read(source.with_extension("idx")).unwrap(), b"corrupted sidecar");
+    }
+
+    #[test]
+    fn corrupted_active_overlay_never_falls_back_to_older_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("cache.bin");
+        let old = entry("D:/same", 10, 1, "legacy");
+        let bytes = bincode::DefaultOptions::new().serialize(&[&old]).unwrap();
+        fs::write(&source, &bytes).unwrap();
+        let new = entry("D:/same", 11, 2, "newer");
+        save(&source, [&new], 0, false).unwrap();
+        fs::write(root_for(&source).join("manifest.json"), b"invalid manifest").unwrap();
+        assert!(load::<Entry>(&source, &BTreeMap::from([("D:/same", (10, 1))])).is_err());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn overlapping_writers_preserve_both_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("cache.bin");
+        let old = entry("D:/old", 10, 1, "legacy");
+        let bytes = bincode::DefaultOptions::new().serialize(&[&old]).unwrap();
+        fs::write(&source, &bytes).unwrap();
+        let a = entry("D:/a", 11, 2, "a");
+        let b = entry("D:/b", 12, 3, "b");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let barrier = &barrier;
+            let source = &source;
+            scope.spawn(move || { barrier.wait(); save(source, [&a], 0, false).unwrap(); });
+            scope.spawn(move || { barrier.wait(); save(source, [&b], 0, false).unwrap(); });
+        });
+        let requests = BTreeMap::from([("D:/old", (10, 1)), ("D:/a", (11, 2)), ("D:/b", (12, 3))]);
+        assert_eq!(load::<Entry>(&source, &requests).unwrap().0.len(), 3);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
     }
 }
