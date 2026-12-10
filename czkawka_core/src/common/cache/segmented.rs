@@ -63,7 +63,32 @@ fn configured_limit(value: Option<&str>) -> Result<u64, String> {
 }
 
 pub(crate) fn segment_limit_from_env() -> Result<u64, String> {
-    configured_limit(std::env::var("KROKET_CACHE_SEGMENT_MB").ok().as_deref())
+    if let Ok(value) = std::env::var("KROKET_CACHE_SEGMENT_MB") {
+        return configured_limit(Some(&value));
+    }
+    let Some(config) = crate::common::config_cache_path::get_config_cache_path() else { return configured_limit(None); };
+    match fs::read_to_string(config.config_folder.join("kroket-segment-size.txt")) {
+        Ok(value) => configured_limit(Some(value.trim())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => configured_limit(None),
+        Err(error) => Err(format!("Cannot read segment size setting: {error}")),
+    }
+}
+
+pub fn configured_segment_mib() -> Result<u64, String> {
+    segment_limit_from_env().map(|bytes| bytes / MIB)
+}
+
+pub fn save_segment_mib(mib: u64) -> Result<(), String> {
+    configured_limit(Some(&mib.to_string()))?;
+    if std::env::var_os("KROKET_CACHE_SEGMENT_MB").is_some() {
+        return Err("KROKET_CACHE_SEGMENT_MB environment override is active; remove it to change the setting.".to_string());
+    }
+    let config = crate::common::config_cache_path::get_config_cache_path().ok_or("Cache configuration unavailable")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&config.config_folder).map_err(|e| e.to_string())?;
+    writeln!(temporary.as_file_mut(), "{mib}").map_err(|e| e.to_string())?;
+    temporary.as_file().sync_all().map_err(|e| e.to_string())?;
+    temporary.persist(config.config_folder.join("kroket-segment-size.txt")).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn segment_path(generation: &Path, index: usize) -> PathBuf {
@@ -123,6 +148,36 @@ impl Snapshot {
         let segment = self.manifest.segments.get(index).ok_or("Invalid cache segment index")?;
         let (generation, slot) = segment.file.as_ref().map_or((self.manifest.generation.as_str(), index), |file| (file.generation.as_str(), file.slot));
         Ok(segment_path(&self.root.join(generation), slot))
+    }
+
+    /// Validate every active file before permitting reclamation. No file is
+    /// removed if the active manifest or any referenced file is damaged.
+    pub(crate) fn validate_files(&self) -> Result<BTreeSet<PathBuf>, String> {
+        let mut paths = BTreeSet::new();
+        for (index, segment) in self.manifest.segments.iter().enumerate() {
+            let path = self.segment_file_path(index)?;
+            let parent = path.parent().ok_or("Missing segment directory")?;
+            if !fs::symlink_metadata(parent).map_err(|e| e.to_string())?.file_type().is_dir()
+                || !fs::symlink_metadata(&path).map_err(|e| e.to_string())?.file_type().is_file()
+                || !paths.insert(path.clone()) {
+                return Err("Invalid or duplicate active segment path".to_string());
+            }
+            let mut file = BufReader::with_capacity(256 * 1024, File::open(&path).map_err(|e| e.to_string())?);
+            let mut checksum = crc32fast::Hasher::new();
+            let mut remaining = segment.bytes;
+            let mut buffer = [0_u8; 64 * 1024];
+            while remaining != 0 {
+                let n = remaining.min(buffer.len() as u64) as usize;
+                file.read_exact(&mut buffer[..n]).map_err(|e| e.to_string())?;
+                checksum.update(&buffer[..n]);
+                remaining -= n as u64;
+            }
+            let mut extra = [0_u8; 1];
+            if file.read(&mut extra).map_err(|e| e.to_string())? != 0 || checksum.finalize() != segment.crc32 {
+                return Err(format!("Active segment checksum mismatch: {}", path.display()));
+            }
+        }
+        Ok(paths)
     }
 
     /// Visit each requested segment once, and retain only records matching
@@ -410,6 +465,50 @@ pub(crate) fn export_json<T: DeserializeOwned + Serialize>(root: &Path) -> Resul
     Ok(())
 }
 
+/// Delete only unreferenced, regular segment files with the exact generated
+/// filename pattern. Caller holds the logical cache lock. Never recurse into
+/// symlinks or delete arbitrary files, legacy cache files, or sidecar indexes.
+pub(crate) fn reclaim_obsolete(
+    root: &Path, stop: &std::sync::atomic::AtomicBool,
+) -> Result<(usize, u64), String> {
+    use std::sync::atomic::Ordering;
+    let Some(snapshot) = Snapshot::open(root)? else { return Ok((0, 0)); };
+    let active = snapshot.validate_files()?;
+    let mut removed = 0;
+    let mut bytes = 0;
+    for item in fs::read_dir(root).map_err(|e| e.to_string())? {
+        if stop.load(Ordering::Relaxed) { break; }
+        let item = item.map_err(|e| e.to_string())?;
+        if !item.file_type().map_err(|e| e.to_string())?.is_dir()
+            || !item.file_name().to_str().is_some_and(valid_generation) {
+            continue;
+        }
+        for file in fs::read_dir(item.path()).map_err(|e| e.to_string())? {
+            if stop.load(Ordering::Relaxed) { break; }
+            let file = file.map_err(|e| e.to_string())?;
+            if !file.file_type().map_err(|e| e.to_string())?.is_file() || active.contains(&file.path()) { continue; }
+            let name = file.file_name();
+            let valid = name.to_str().and_then(|s| s.strip_prefix("segment-")).and_then(|s| s.strip_suffix(".bin"))
+                .is_some_and(|digits| digits.len() >= 6 && digits.bytes().all(|b| b.is_ascii_digit()));
+            if !valid { continue; }
+            // Check the header too, so similarly named unrelated files survive.
+            let mut input = File::open(file.path()).map_err(|e| e.to_string())?;
+            let mut magic = [0_u8; 8];
+            if input.read_exact(&mut magic).is_err() || &magic != MAGIC { continue; }
+            let size = input.metadata().map_err(|e| e.to_string())?.len();
+            drop(input);
+            fs::remove_file(file.path()).map_err(|e| e.to_string())?;
+            removed += 1;
+            bytes += size;
+        }
+        // Only empty directories are eligible, never recursively remove a tree.
+        if item.file_name().to_str() != Some(snapshot.manifest.generation.as_str()) {
+            let _ = fs::remove_dir(item.path());
+        }
+    }
+    Ok((removed, bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,5 +675,38 @@ mod tests {
         assert_eq!(selected.entries.len(), 3);
         assert_eq!(&selected.entries[changed.path.to_str().unwrap()], &changed);
         assert_eq!(&selected.entries[new.path.to_str().unwrap()], &new);
+    }
+
+    #[test]
+    fn reclaim_only_unreferenced_valid_segment_files() {
+        use std::sync::atomic::AtomicBool;
+        let temp = tempfile::tempdir().unwrap();
+        let entries = records();
+        let first = write_records(temp.path(), &entries, 128).unwrap();
+        let old = temp.path().join(&first.generation);
+        fs::write(old.join("keep.txt"), b"not ours").unwrap();
+        let second = write_records(temp.path(), &entries, 128).unwrap();
+        let stop = AtomicBool::new(false);
+        let active = Snapshot::open(temp.path()).unwrap().unwrap();
+        let paths = active.validate_files().unwrap();
+        let (count, _) = reclaim_obsolete(temp.path(), &stop).unwrap();
+        assert_eq!(count, first.segments.len());
+        assert!(old.join("keep.txt").exists());
+        assert!(paths.iter().all(|path| path.is_file()));
+        assert!(temp.path().join(second.generation).is_dir());
+    }
+
+    #[test]
+    fn damaged_active_segment_blocks_all_reclamation() {
+        use std::sync::atomic::AtomicBool;
+        let temp = tempfile::tempdir().unwrap();
+        let entries = records();
+        let first = write_records(temp.path(), &entries, 128).unwrap();
+        let second = write_records(temp.path(), &entries, 128).unwrap();
+        let old = segment_path(&temp.path().join(first.generation), 0);
+        let damaged = segment_path(&temp.path().join(second.generation), 0);
+        fs::write(damaged, b"broken").unwrap();
+        assert!(reclaim_obsolete(temp.path(), &AtomicBool::new(false)).is_err());
+        assert!(old.is_file());
     }
 }

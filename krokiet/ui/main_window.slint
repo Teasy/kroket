@@ -371,8 +371,8 @@ export component MainWindow inherits Window {
         width: root.width;
         x: 0.0; y: 0.0;
 
-        start_cleaning() => {
-            Callabler.start_cache_cleaning();
+        start_cleaning(operation) => {
+            Callabler.start_cache_cleaning(operation);
         }
 
         stop_cleaning() => {

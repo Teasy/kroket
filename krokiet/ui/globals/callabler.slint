@@ -81,7 +81,8 @@ export global Callabler {
     callback open_config_folder();
     callback open_cache_folder();
 
-    callback start_cache_cleaning();
+    callback start_cache_cleaning(int);
+    callback save_cache_segment_size(string);
     callback stop_cache_cleaning();
 
     callback open_link(string);

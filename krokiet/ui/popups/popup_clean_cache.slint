@@ -7,13 +7,13 @@ import { GuiState } from "../globals/gui_state.slint";
 
 export component PopupCleanCache inherits Rectangle {
     callback show_popup();
-    callback start_cleaning();
+    callback start_cleaning(int);
     callback stop_cleaning();
 
     in-out property <bool> stopped_by_user: false;
 
     private property <length> popup_width: 500px;
-    private property <length> popup_height: 300px;
+    private property <length> popup_height: 420px;
 
     popup_window := PopupWindow {
         width: popup_width;
@@ -39,7 +39,7 @@ export component PopupCleanCache inherits Rectangle {
                     Text {
                         vertical-stretch: 0.0;
                         min-height: 30px;
-                        text <=> Translations.popup_clean_cache_title_text;
+                        text: "Cache maintenance";
                         vertical-alignment: center;
                         horizontal-alignment: center;
                         font-size: FontSizes.normal;
@@ -54,10 +54,14 @@ export component PopupCleanCache inherits Rectangle {
                         if !GuiState.cache_cleaning_is_cleaning && !GuiState.cache_cleaning_finished: VerticalLayout {
                             spacing: 10px;
                             Text {
-                                text <=> Translations.popup_clean_cache_confirmation_text;
+                                text: "Choose a cache maintenance operation. Indexing never modifies legacy caches. Reclaiming removes only obsolete segment files, after validating all active files. Legacy cleaning can remove outdated legacy records.";
                                 horizontal-alignment: TextHorizontalAlignment.center;
                                 font-size: FontSizes.normal;
                                 wrap: word-wrap;
+                            }
+                            Button {
+                                text: "Clean legacy records (modifies original cache)";
+                                clicked => { root.begin_operation(2); }
                             }
                         }
 
@@ -170,13 +174,13 @@ export component PopupCleanCache inherits Rectangle {
                     spacing: 10px;
 
                     if !GuiState.cache_cleaning_is_cleaning && !GuiState.cache_cleaning_finished: Button {
-                        text <=> Translations.clean_button_text;
-                        clicked => {
-                            GuiState.cache_cleaning_is_cleaning = true;
-                            GuiState.cache_cleaning_finished = false;
-                            root.stopped_by_user = false;
-                            root.start_cleaning();
-                        }
+                        text: "Build indexes";
+                        clicked => { root.begin_operation(0); }
+                    }
+
+                    if !GuiState.cache_cleaning_is_cleaning && !GuiState.cache_cleaning_finished: Button {
+                        text: "Reclaim segments";
+                        clicked => { root.begin_operation(1); }
                     }
 
                     if GuiState.cache_cleaning_is_cleaning: Button {
@@ -199,6 +203,13 @@ export component PopupCleanCache inherits Rectangle {
                 }
             }
         }
+    }
+
+    function begin_operation(operation: int) {
+        GuiState.cache_cleaning_is_cleaning = true;
+        GuiState.cache_cleaning_finished = false;
+        root.stopped_by_user = false;
+        root.start_cleaning(operation);
     }
 
     show_popup() => {

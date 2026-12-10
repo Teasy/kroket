@@ -15,7 +15,8 @@ use std::path::Path;
 use std::{fs, mem};
 
 use bincode::Options;
-pub use cleaning::{CacheCleaningStatistics, CacheProgressCleaning, clean_all_cache_files};
+pub use cleaning::{CacheCleaningStatistics, CacheProgressCleaning, CacheMaintenance, clean_all_cache_files, maintain_cache_files};
+pub use segmented::{configured_segment_mib, save_segment_mib};
 use fun_time::fun_time;
 use humansize::{BINARY, format_size};
 use indexmap::IndexMap;

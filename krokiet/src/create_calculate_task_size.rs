@@ -53,6 +53,37 @@ fn collect_file_size_and_count(path: &std::path::Path, extensions: Option<&[&str
     (total_size, total_count)
 }
 
+// Count the actual disk footprint of the segmented caches, including
+// obsolete generations pending explicit reclamation. Never follow symlinks.
+fn collect_segment_storage(path: &std::path::Path) -> (u64, u64) {
+    let mut bytes = 0_u64;
+    let mut count = 0_u64;
+    let mut stack = Vec::new();
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry.file_name().to_str().is_some_and(|name| name.starts_with("cache_") && name.ends_with(".bin.segments")) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = fs::read_dir(directory) else { continue; };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue; };
+            if kind.is_dir() && entry.file_name().to_str().is_some_and(|name| name.starts_with("gen-")) {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                if let Ok(metadata) = entry.metadata() {
+                    bytes = bytes.saturating_add(metadata.len());
+                    count += 1;
+                }
+            }
+        }
+    }
+    (bytes, count)
+}
+
 pub fn cache_size_count_task(task_receiver: &std::sync::mpsc::Receiver<std::sync::mpsc::Sender<SizeCountResult>>) {
     let Some(cache_dir) = get_config_cache_path().map(|p| p.cache_folder) else {
         info!("Cannot get config cache path, skipping size of config cache calculation.");
@@ -61,7 +92,10 @@ pub fn cache_size_count_task(task_receiver: &std::sync::mpsc::Receiver<std::sync
     let thumbnails_dir = cache_dir.join(VIDEO_THUMBNAILS_SUBFOLDER);
     while let Ok(sender) = task_receiver.recv() {
         let (video_thumbnails_size_bytes, video_thumbnails_count) = collect_file_size_and_count(&thumbnails_dir, Some(&["jpg"]));
-        let (cache_files_size_bytes, cache_files_count) = collect_file_size_and_count(&cache_dir, Some(&["bin", "json"]));
+        let (legacy_bytes, legacy_count) = collect_file_size_and_count(&cache_dir, Some(&["bin", "json", "idx"]));
+        let (segment_bytes, segment_count) = collect_segment_storage(&cache_dir);
+        let cache_files_size_bytes = legacy_bytes.saturating_add(segment_bytes);
+        let cache_files_count = legacy_count.saturating_add(segment_count);
         let (log_file_size_bytes, log_file_count) = collect_file_size_and_count(&cache_dir, Some(&["log"]));
 
         let result = SizeCountResult {

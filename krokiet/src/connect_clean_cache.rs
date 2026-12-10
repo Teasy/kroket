@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crossbeam_channel::Sender;
-use czkawka_core::common::cache::{CacheProgressCleaning, clean_all_cache_files};
+use czkawka_core::common::cache::{CacheProgressCleaning, CacheMaintenance, clean_all_cache_files, maintain_cache_files, configured_segment_mib, save_segment_mib};
 use humansize::{BINARY, format_size};
 use slint::ComponentHandle;
 
@@ -11,11 +11,21 @@ use crate::create_calculate_task_size::{SizeCountResult, update_cache_sizes};
 use crate::{CacheCleaningProgress, CacheCleaningResult, Callabler, GuiState, MainWindow, flk};
 
 pub(crate) fn connect_clean_cache(app: &MainWindow, cache_size_task_sender: std::sync::mpsc::Sender<std::sync::mpsc::Sender<SizeCountResult>>) {
+    app.global::<GuiState>().set_cache_segment_mib(configured_segment_mib().map_or_else(|_| "100".to_owned(), |value| value.to_string()).into());
+    let settings_weak = app.as_weak();
+    app.global::<Callabler>().on_save_cache_segment_size(move |value| {
+        let Some(app) = settings_weak.upgrade() else { return; };
+        let result = value.trim().parse::<u64>().map_err(|_| "Enter a whole number from 1 to 1024 MiB.".to_string()).and_then(save_segment_mib);
+        match result {
+            Ok(()) => app.global::<GuiState>().set_cache_segment_status("Saved for newly created caches. Existing caches are unchanged.".into()),
+            Err(error) => app.global::<GuiState>().set_cache_segment_status(error.into()),
+        }
+    });
     let app_weak = app.as_weak();
     let stop_flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let stop_flag_start: Arc<AtomicBool> = stop_flag.clone();
 
-    app.global::<Callabler>().on_start_cache_cleaning(move || {
+    app.global::<Callabler>().on_start_cache_cleaning(move |operation| {
         let app_weak = app_weak.clone();
         let stop_flag = stop_flag_start.clone();
         let cache_size_task_sender = cache_size_task_sender.clone();
@@ -55,7 +65,12 @@ pub(crate) fn connect_clean_cache(app: &MainWindow, cache_size_task_sender: std:
                 }
             });
 
-            let result = clean_all_cache_files(&stop_flag, Some(&progress_sender));
+            let result = match operation {
+                0 => maintain_cache_files(CacheMaintenance::BuildIndexes, &stop_flag, |p| { let _ = progress_sender.send(p); }),
+                1 => maintain_cache_files(CacheMaintenance::ReclaimSegments, &stop_flag, |p| { let _ = progress_sender.send(p); }),
+                2 => clean_all_cache_files(&stop_flag, Some(&progress_sender)),
+                _ => Err("Unknown cache maintenance operation".to_string()),
+            };
             // Drop the sender so the progress thread sees Disconnected and exits its loop.
             drop(progress_sender);
 
@@ -72,12 +87,16 @@ pub(crate) fn connect_clean_cache(app: &MainWindow, cache_size_task_sender: std:
                     match result {
                         Ok(stats) => {
                             let processed_files_text = flk!("rust_cache_processed_files", files = stats.total_files_found);
-                            let entries_stats_text = flk!(
+                            let entries_stats_text = if operation == 0 {
+                                format!("Indexed {} records in {} caches", stats.total_entries_left, stats.successfully_cleaned)
+                            } else if operation == 1 {
+                                format!("Removed {} unreferenced segment files", stats.total_entries_removed)
+                            } else { flk!(
                                 "rust_cache_entries_stats",
                                 removed = stats.total_entries_removed,
                                 all = stats.total_entries_before,
                                 left = stats.total_entries_left
-                            );
+                            ) };
                             let size_reduced = stats.total_size_before.saturating_sub(stats.total_size_after);
                             let size_stats_text = flk!("rust_cache_size_reduced", size = format_size(size_reduced, BINARY));
                             let time_text = flk!("rust_cache_time_elapsed", time = elapsed);
@@ -99,7 +118,7 @@ pub(crate) fn connect_clean_cache(app: &MainWindow, cache_size_task_sender: std:
                                 entries_stats_text: "".into(),
                                 size_stats_text: "".into(),
                                 time_text: time_text.into(),
-                                errors_count: 0,
+                                errors_count: 1,
                                 errors: e.into(),
                             };
                             gui_state.set_cache_cleaning_result(slint_result);

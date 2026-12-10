@@ -774,6 +774,25 @@ export component SettingsList inherits VerticalLayout {
                 }
             }
 
+            TextComponent {
+                name: "New cache segment size (MiB)";
+                model <=> GuiState.cache_segment_mib;
+            }
+            Button {
+                text: "Apply segment size";
+                clicked => { Callabler.save_cache_segment_size(GuiState.cache_segment_mib); }
+            }
+            Text {
+                text: "1–1024 MiB. Applies to new caches only. Existing cache files are not rewritten.";
+                wrap: word-wrap;
+                font-size: FontSizes.small;
+            }
+            if GuiState.cache_segment_status != "": Text {
+                text: GuiState.cache_segment_status;
+                wrap: word-wrap;
+                font-size: FontSizes.small;
+            }
+
             if Translations.settings_cache_number_size_text != "": HeaderText {
                 text <=> Translations.settings_cache_number_size_text;
             }

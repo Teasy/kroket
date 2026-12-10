@@ -152,6 +152,8 @@ export global GuiState {
 
     in-out property <bool> file_dialog_open: false;
 
+    in-out property <string> cache_segment_mib: "100";
+    in-out property <string> cache_segment_status: "";
     in-out property <bool> cache_cleaning_is_cleaning: false;
     in-out property <bool> cache_cleaning_finished: false;
     in-out property <CacheCleaningProgress> cache_cleaning_progress: {

@@ -24,7 +24,7 @@ use crate::tools::duplicate::DuplicateEntry;
 use crate::tools::exif_remover::ExifEntry;
 use crate::tools::same_music::MusicEntry;
 use crate::tools::similar_images::ImagesEntry;
-use crate::tools::similar_videos::VideosEntry;
+use crate::tools::similar_videos::{VideosEntry, VideoAudioEntry};
 use crate::tools::video_optimizer::{VideoCropEntry, VideoTranscodeEntry};
 
 #[derive(Debug, Clone, Default)]
@@ -147,6 +147,7 @@ enum CacheType {
     MusicFingerprints,
     SimilarImages,
     SimilarVideos,
+    VideoAudio,
     BrokenFiles,
     ExifRemover,
     VideoTranscode,
@@ -168,6 +169,8 @@ impl CacheType {
             Some(Self::SimilarImages)
         } else if filename.starts_with(&format!("cache_similar_videos_{CACHE_VIDEO_VERSION}__")) && filename.ends_with(".bin") {
             Some(Self::SimilarVideos)
+        } else if filename == format!("cache_similar_videos_audio_{CACHE_VERSION}.bin") {
+            Some(Self::VideoAudio)
         } else if filename == format!("cache_broken_files_{CACHE_BROKEN_FILES_VERSION}.bin") {
             Some(Self::BrokenFiles)
         } else if filename == format!("cache_exif_remover_{CACHE_VERSION}.bin") {
@@ -180,6 +183,109 @@ impl CacheType {
             None
         }
     }
+}
+
+/// Explicit read-only legacy indexing or safe reclamation of obsolete overlay
+/// segments. Legacy cleaning remains a separate, clearly destructive action.
+#[derive(Clone, Copy)]
+pub enum CacheMaintenance {
+    BuildIndexes,
+    ReclaimSegments,
+}
+
+pub fn maintain_cache_files(
+    operation: CacheMaintenance,
+    stop: &AtomicBool,
+    mut progress: impl FnMut(CacheProgressCleaning),
+) -> Result<CacheCleaningStatistics, String> {
+    let config = get_config_cache_path().ok_or("Cache folder unavailable")?;
+    maintain_folder(&config.cache_folder, operation, stop, &mut progress)
+}
+
+fn maintain_folder(
+    folder: &Path, operation: CacheMaintenance, stop: &AtomicBool,
+    progress: &mut impl FnMut(CacheProgressCleaning),
+) -> Result<CacheCleaningStatistics, String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        let source = match operation {
+            CacheMaintenance::BuildIndexes if kind.is_file() => name,
+            CacheMaintenance::ReclaimSegments if kind.is_dir() => {
+                let Some(source) = name.strip_suffix(".segments") else { continue; };
+                source
+            }
+            _ => continue,
+        };
+        if let Some(ty) = CacheType::from_filename(source) {
+            files.push((folder.join(source), source.to_owned(), ty));
+        }
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    let total = files.len();
+    let mut stats = CacheCleaningStatistics::default();
+    for (i, (path, name, ty)) in files.into_iter().enumerate() {
+        if stop.load(Ordering::Relaxed) { break; }
+        stats.total_files_found += 1;
+        let mut last_report = std::time::Instant::now();
+        let mut report = |checked: usize, all: usize| {
+            progress(CacheProgressCleaning {
+                current_cache_file: i + 1, total_cache_files: total,
+                current_file_name: name.clone(), checked_entries: checked, all_entries: all,
+            });
+        };
+        report(0, 0);
+        let result = (|| {
+            let _lock = super::overlay::lock_cache(&path)?;
+            if stop.load(Ordering::Relaxed) { return Ok((0, 0)); }
+            match operation {
+                CacheMaintenance::BuildIndexes => {
+                    let mut on_progress = |p: super::legacy_index::IndexProgress| {
+                        if last_report.elapsed() >= std::time::Duration::from_millis(100) || p.records == p.total_records {
+                            report(usize::try_from(p.records).unwrap_or(usize::MAX), usize::try_from(p.total_records).unwrap_or(usize::MAX));
+                            last_report = std::time::Instant::now();
+                        }
+                        !stop.load(Ordering::Relaxed)
+                    };
+                    use super::legacy_index::build_index;
+                    let count = match ty {
+                        CacheType::Duplicates => build_index::<DuplicateEntry>(&path, &mut on_progress),
+                        CacheType::MusicTags | CacheType::MusicFingerprints => build_index::<MusicEntry>(&path, &mut on_progress),
+                        CacheType::SimilarImages => build_index::<ImagesEntry>(&path, &mut on_progress),
+                        CacheType::SimilarVideos => build_index::<VideosEntry>(&path, &mut on_progress),
+                        CacheType::VideoAudio => build_index::<VideoAudioEntry>(&path, &mut on_progress),
+                        CacheType::BrokenFiles => build_index::<BrokenEntry>(&path, &mut on_progress),
+                        CacheType::ExifRemover => build_index::<ExifEntry>(&path, &mut on_progress),
+                        CacheType::VideoTranscode => build_index::<VideoTranscodeEntry>(&path, &mut on_progress),
+                        CacheType::VideoCrop => build_index::<VideoCropEntry>(&path, &mut on_progress),
+                    }.map_err(|e| e.to_string())?;
+                    Ok((usize::try_from(count).unwrap_or(usize::MAX), 0))
+                }
+                CacheMaintenance::ReclaimSegments => super::segmented::reclaim_obsolete(&super::overlay::root_for(&path), stop),
+            }
+        })();
+        match result {
+            Ok((count, bytes)) => {
+                stats.successfully_cleaned += 1;
+                match operation {
+                    CacheMaintenance::BuildIndexes => stats.total_entries_left += count,
+                    CacheMaintenance::ReclaimSegments => {
+                        stats.total_entries_removed += count;
+                        stats.total_size_before += bytes;
+                    }
+                }
+            }
+            Err(error) => {
+                if stop.load(Ordering::Relaxed) { break; }
+                stats.files_with_errors += 1;
+                stats.errors.push(format!("{name}: {error}"));
+            }
+        }
+    }
+    Ok(stats)
 }
 
 #[fun_time(message = "clean_all_cache_files", level = "debug")]
@@ -273,6 +379,7 @@ pub fn clean_all_cache_files(stop_flag: &Arc<AtomicBool>, cache_progress_sender:
             CacheType::MusicTags | CacheType::MusicFingerprints => clean_cache_file_typed::<MusicEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::SimilarImages => clean_cache_file_typed::<ImagesEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::SimilarVideos => clean_cache_file_typed::<VideosEntry>(&path, stop_flag, &checked_entries, &all_entries),
+            CacheType::VideoAudio => clean_cache_file_typed::<VideoAudioEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::BrokenFiles => clean_cache_file_typed::<BrokenEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::ExifRemover => clean_cache_file_typed::<ExifEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::VideoTranscode => clean_cache_file_typed::<VideoTranscodeEntry>(&path, stop_flag, &checked_entries, &all_entries),
@@ -823,5 +930,31 @@ mod tests {
         assert!(cancelled.is_none());
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn manual_index_dispatch_preserves_original_duplicate_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let filename = format!("cache_duplicates_blake3_{CACHE_DUPLICATE_VERSION}.bin");
+        let path = temp.path().join(&filename);
+        let entries = vec![
+            DuplicateEntry { path: "D:/a".into(), modified_date: 2, size: 10, hash: "a".to_string() },
+            DuplicateEntry { path: "D:/b".into(), modified_date: 3, size: 20, hash: "b".to_string() },
+        ];
+        let bytes = bincode::DefaultOptions::new().serialize(&entries).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let unrelated = temp.path().join("unrelated.bin");
+        fs::write(&unrelated, b"not a cache").unwrap();
+        let stop = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let result = maintain_folder(temp.path(), CacheMaintenance::BuildIndexes, &stop, &mut |p| progress.push(p)).unwrap();
+        assert_eq!(result.files_with_errors, 0, "{:?}", result.errors);
+        assert_eq!(result.successfully_cleaned, 1);
+        assert_eq!(result.total_entries_left, 2);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(path.with_extension("idx").is_file());
+        assert!(!unrelated.with_extension("idx").exists());
+        assert!(progress.iter().any(|p| p.checked_entries == 2 && p.all_entries == 2));
+        assert!(super::super::legacy_index::LegacyIndex::open(&path).unwrap().is_some());
     }
 }
