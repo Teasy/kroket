@@ -68,7 +68,7 @@ pub(crate) fn segment_limit_from_env() -> Result<u64, String> {
     if let Ok(value) = std::env::var("KROKET_CACHE_SEGMENT_MB") {
         return configured_limit(Some(&value));
     }
-    let Some(config) = crate::common::config_cache_path::get_config_cache_path() else { return configured_limit(None); };
+    let Some(config) = crate::common::config_cache_path::try_get_config_cache_path() else { return configured_limit(None); };
     match fs::read_to_string(config.config_folder.join("kroket-segment-size.txt")) {
         Ok(value) => configured_limit(Some(value.trim())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => configured_limit(None),

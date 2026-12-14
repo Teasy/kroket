@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::{Arc, atomic};
+use std::sync::{Arc, Condvar, Mutex, Weak, atomic};
 use std::thread;
 use std::thread::{JoinHandle, sleep};
 use std::time::{Duration, Instant};
@@ -94,9 +94,46 @@ pub(crate) fn prepare_thread_handler_common(progress_sender: Option<&Sender<Prog
     ProgressThreadHandler::new(progress_thread_sender, progress_thread_running, progress_status)
 }
 
+// Pauses belong to the scan's existing stop token. Independent core users
+// and other operations are never paused merely because the GUI scan is.
+static PAUSED_SCANS: Mutex<Vec<Weak<AtomicBool>>> = Mutex::new(Vec::new());
+static PAUSE_CHANGED: Condvar = Condvar::new();
+static ANY_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Request or release a cooperative pause. Workers keep their current stack,
+/// hashing state and completed results. This does not signal cancellation.
+pub fn set_scan_paused(stop_flag: &Arc<AtomicBool>, paused: bool) {
+    let mut scans = PAUSED_SCANS.lock().expect("Pause state poisoned");
+    scans.retain(|token| token.strong_count() != 0 && !token.ptr_eq(&Arc::downgrade(stop_flag)));
+    if paused && !stop_flag.load(atomic::Ordering::Acquire) {
+        scans.push(Arc::downgrade(stop_flag));
+    }
+    ANY_PAUSED.store(!scans.is_empty(), atomic::Ordering::Release);
+    PAUSE_CHANGED.notify_all();
+}
+
+/// Stop must wake sleepers, not wait for Resume.
+pub fn request_scan_stop(stop_flag: &Arc<AtomicBool>) {
+    stop_flag.store(true, atomic::Ordering::Release);
+    set_scan_paused(stop_flag, false);
+}
+
 #[inline]
 pub(crate) fn check_if_stop_received(stop_flag: &Arc<AtomicBool>) -> bool {
-    stop_flag.load(atomic::Ordering::Relaxed)
+    if stop_flag.load(atomic::Ordering::Acquire) { return true; }
+    if ANY_PAUSED.load(atomic::Ordering::Acquire) {
+        let token = Arc::downgrade(stop_flag);
+        let mut scans = PAUSED_SCANS.lock().expect("Pause state poisoned");
+        while scans.iter().any(|candidate| candidate.ptr_eq(&token))
+            && !stop_flag.load(atomic::Ordering::Acquire)
+        {
+            // Usually awakened immediately by Resume or Stop. A bounded sleep
+            // also respects existing clients that set the atomic flag directly.
+            (scans, _) = PAUSE_CHANGED.wait_timeout(scans, Duration::from_millis(100))
+                .expect("Pause state poisoned");
+        }
+    }
+    stop_flag.load(atomic::Ordering::Acquire)
 }
 
 #[fun_time(message = "send_info_and_wait_for_ending_all_threads", level = "debug")]
@@ -158,5 +195,45 @@ mod tests {
         assert_eq!(handler.size_counter().load(atomic::Ordering::Relaxed), 1000);
 
         handler.join_thread();
+    }
+
+    #[test]
+    fn pause_resume_keeps_worker_position_and_isolates_other_scans() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let other = Arc::new(AtomicBool::new(false));
+        set_scan_paused(&stop, true);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_token = stop.clone();
+        let worker = std::thread::spawn(move || {
+            sender.send(1).unwrap();
+            let stopped = check_if_stop_received(&worker_token);
+            sender.send(if stopped { 3 } else { 2 }).unwrap();
+        });
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        let blocked = receiver.recv_timeout(Duration::from_millis(150));
+        let independent = !check_if_stop_received(&other);
+        set_scan_paused(&stop, false);
+        assert!(matches!(blocked, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        assert!(independent);
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn stop_releases_all_paused_workers() {
+        let stop = Arc::new(AtomicBool::new(false));
+        set_scan_paused(&stop, true);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..4).map(|_| {
+            let token = stop.clone();
+            let sender = sender.clone();
+            std::thread::spawn(move || sender.send(check_if_stop_received(&token)).unwrap())
+        }).collect();
+        drop(sender);
+        let blocked = receiver.recv_timeout(Duration::from_millis(150));
+        request_scan_stop(&stop);
+        assert!(matches!(blocked, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        for _ in 0..4 { assert!(receiver.recv_timeout(Duration::from_secs(2)).unwrap()); }
+        for worker in workers { worker.join().unwrap(); }
     }
 }

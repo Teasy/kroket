@@ -5,13 +5,14 @@ import { FontSizes } from "../globals/fonts.slint";
 
 export component Progress {
     in-out property <ProgressToSend> progress_datas;
+    in property <bool> pause_requested: false;
     preferred-width: 400px;
     preferred-height: 40px;
     VerticalLayout {
         padding-top: 5px;
         Text {
             font-size: FontSizes.normal;
-            text: progress-datas.step_name;
+            text: root.pause_requested ? "Pause requested · " + progress-datas.step_name : progress-datas.step_name;
             horizontal-alignment: TextHorizontalAlignment.center;
         }
 

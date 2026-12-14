@@ -92,6 +92,9 @@ pub(crate) fn connect_scan_button(
             return;
         }
 
+        stop_flag.store(false, Ordering::Release);
+        czkawka_core::common::progress_stop_handler::set_scan_paused(&stop_flag, false);
+        app.set_scan_paused(false);
         app.set_scan_generation(app.get_scan_generation().wrapping_add(1));
         let progress_sender = progress_sender.clone();
         let stop_flag = stop_flag.clone();

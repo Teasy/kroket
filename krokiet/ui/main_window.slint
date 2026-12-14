@@ -44,6 +44,7 @@ export component MainWindow inherits Window {
     default-font-size: FontSizes.normal;
 
     callback scan_stopping;
+    callback scan_pause_changed(bool);
     callback scan_starting(ActiveTab);
     callback folder_choose_requested(bool);
     callback file_choose_requested(bool);
@@ -70,6 +71,7 @@ export component MainWindow inherits Window {
     in-out property <string> text_summary_text: "";
     in-out property <bool> stop_requested: false;
     in-out property <bool> scanning: false;
+    in-out property <bool> scan_paused: false;
     in-out property <int> scan_generation: 0;
     in-out property <bool> processing: false;
     in-out property <ProgressToSend> progress_datas: {
@@ -181,6 +183,7 @@ export component MainWindow inherits Window {
                 if root.scanning || root.processing: Progress {
                     horizontal-stretch: 0.0;
                     progress_datas <=> root.progress_datas;
+                    pause_requested: root.scan_paused;
                 }
             }
         }
@@ -205,7 +208,10 @@ export component MainWindow inherits Window {
             scanning <=> root.scanning;
             processing <=> root.processing;
             stop_requested <=> root.stop_requested;
+            scan_paused <=> root.scan_paused;
+            scan_pause_changed(paused) => { root.scan_pause_changed(paused); }
             scan_stopping => {
+                root.scan_paused = false;
                 text_summary_text = Translations.stopping_scan_text;
                 root.scan_stopping();
             }
@@ -488,6 +494,8 @@ export component MainWindow inherits Window {
 
     scan_ended(scan_text) => {
         text_summary_text = scan_text;
+        root.scan_paused = false;
+        root.scan_pause_changed(false);
         root.scanning = false;
         root.stop_requested = false;
     }

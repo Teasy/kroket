@@ -228,7 +228,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("cache.bin");
         let old = entry("D:/old", 10, 1, "original");
-        let bytes = bincode::DefaultOptions::new().serialize(&[&old]).unwrap();
+        let bytes = bincode::DefaultOptions::new().serialize(&vec![&old]).unwrap();
         fs::write(&source, &bytes).unwrap();
         legacy_index::build_index::<Entry>(&source, |_| true).unwrap();
         fs::write(source.with_extension("idx"), b"corrupted sidecar").unwrap();
@@ -245,7 +245,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("cache.bin");
         let old = entry("D:/same", 10, 1, "legacy");
-        let bytes = bincode::DefaultOptions::new().serialize(&[&old]).unwrap();
+        let bytes = bincode::DefaultOptions::new().serialize(&vec![&old]).unwrap();
         fs::write(&source, &bytes).unwrap();
         let new = entry("D:/same", 11, 2, "newer");
         save(&source, [&new], 0, false).unwrap();
@@ -259,7 +259,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("cache.bin");
         let old = entry("D:/old", 10, 1, "legacy");
-        let bytes = bincode::DefaultOptions::new().serialize(&[&old]).unwrap();
+        let bytes = bincode::DefaultOptions::new().serialize(&vec![&old]).unwrap();
         fs::write(&source, &bytes).unwrap();
         let a = entry("D:/a", 11, 2, "a");
         let b = entry("D:/b", 12, 3, "b");

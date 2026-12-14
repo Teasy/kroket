@@ -310,6 +310,9 @@ pub fn hash_calculation(
     };
     let hasher = &mut *hash_type.hasher();
     loop {
+        if check_if_stop_received(stop_flag) {
+            return Ok(None);
+        }
         let n = match file_handler.read(buffer) {
             Ok(0) => break,
             Ok(t) => t,
@@ -532,5 +535,33 @@ mod tests2 {
         let r = hash_calculation(&mut buf, &e, HashType::Blake3, &Arc::default(), &Arc::default()).expect_err("hash_calculation succeeded");
         assert!(!r.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn full_hash_pause_preserves_result_and_reads_no_data_while_waiting() {
+        use crate::common::progress_stop_handler::set_scan_paused;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hash.bin");
+        let bytes = vec![42_u8; 64 * 1024];
+        std::fs::write(&path, &bytes).unwrap();
+        let entry = DuplicateEntry { path, size: bytes.len() as u64, ..Default::default() };
+        let stop = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicU64::new(0));
+        set_scan_paused(&stop, true);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_stop = stop.clone();
+        let worker_count = count.clone();
+        let worker = std::thread::spawn(move || {
+            sender.send(()).unwrap();
+            hash_calculation(&mut [0_u8; 4096], &entry, HashType::Blake3, &worker_count, &worker_stop)
+        });
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let bytes_read = count.load(Ordering::Relaxed);
+        set_scan_paused(&stop, false);
+        assert_eq!(bytes_read, 0);
+        let hash = worker.join().unwrap().unwrap().unwrap();
+        assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+        assert_eq!(count.load(Ordering::Relaxed), bytes.len() as u64);
     }
 }

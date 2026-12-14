@@ -243,8 +243,10 @@ fn maintain_folder(
             if stop.load(Ordering::Relaxed) { return Ok((0, 0)); }
             match operation {
                 CacheMaintenance::BuildIndexes => {
+                    let mut final_reported = false;
                     let mut on_progress = |p: super::legacy_index::IndexProgress| {
-                        if last_report.elapsed() >= std::time::Duration::from_millis(100) || p.records == p.total_records {
+                        if last_report.elapsed() >= std::time::Duration::from_millis(100) || (p.records == p.total_records && !final_reported) {
+                            final_reported |= p.records == p.total_records;
                             report(usize::try_from(p.records).unwrap_or(usize::MAX), usize::try_from(p.total_records).unwrap_or(usize::MAX));
                             last_report = std::time::Instant::now();
                         }
