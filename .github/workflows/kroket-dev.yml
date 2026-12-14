@@ -149,6 +149,19 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[check-gui]') || contains(github.event.head_commit.message, '[build-exe]')
         run: cargo test --locked -p krokiet --bin krokiet disk_space_monitor::tests
 
+      - name: A9 cache benchmarks and legacy SHA256 integrity
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build-exe]')
+        shell: pwsh
+        run: ./scripts/kroket-cache-benchmark.ps1
+      - name: Upload benchmark reports
+        if: always() && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[build-exe]'))
+        uses: actions/upload-artifact@v6
+        with:
+          name: kroket-cache-benchmarks-${{ github.sha }}
+          path: benchmark-results/
+          if-no-files-found: warn
+          retention-days: 30
+
   publish:
     needs: [reserve-release-tag, windows-x64, cache-tests]
     runs-on: ubuntu-latest
@@ -159,6 +172,10 @@ jobs:
         with:
           name: kroket-windows-x64-${{ github.sha }}
           path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: kroket-cache-benchmarks-${{ github.sha }}
+          path: dist/benchmarks
       - name: Publish versioned release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -172,4 +189,5 @@ jobs:
           refs="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag" "refs/tags/$tag^{}")"
           actual="$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag" '$2 == ref {sha=$1} $2 == ref "^{}" {peeled=$1} END {print peeled ? peeled : sha}')"
           test "$actual" = "$GITHUB_SHA"
-          gh release create "$tag" --verify-tag --repo "$GITHUB_REPOSITORY" --title "kroket $version" --notes "Windows x64. Source commit: $GITHUB_SHA. OpenGL default, software fallback; see commit for changes." kroket.exe SHA256SUMS.txt COMMIT.txt VERSION.txt
+          test -s benchmarks/cache-benchmark.txt
+          gh release create "$tag" --verify-tag --repo "$GITHUB_REPOSITORY" --title "kroket $version" --notes "Windows x64. Source commit: $GITHUB_SHA. OpenGL default, software fallback. Native Windows regression and cache benchmark checks passed. See benchmark report for synthetic workload and measurement limitations." kroket.exe SHA256SUMS.txt COMMIT.txt VERSION.txt benchmarks/cache-benchmark.txt

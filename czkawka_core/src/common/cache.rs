@@ -8,6 +8,8 @@ mod legacy_index;
 mod selective;
 #[allow(dead_code, reason = "Storage engine will be integrated with scan and maintenance in A5")]
 mod segmented;
+#[cfg(test)]
+mod benchmark;
 
 use std::collections::BTreeMap;
 use std::io::{BufReader, BufWriter};

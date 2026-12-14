@@ -384,7 +384,11 @@ fn write_segments<'a, T: Serialize + 'a>(
     Ok(segments)
 }
 
-fn publish_manifest(root: &Path, generation: tempfile::TempDir, mut manifest: Manifest) -> Result<Manifest, String> {
+fn publish_manifest(root: &Path, generation: tempfile::TempDir, manifest: Manifest) -> Result<Manifest, String> {
+    publish_manifest_with(root, generation, manifest, || Ok(()))
+}
+
+fn publish_manifest_with(root: &Path, generation: tempfile::TempDir, mut manifest: Manifest, before_replace: impl FnOnce() -> Result<(), String>) -> Result<Manifest, String> {
     manifest.checksum = Some(manifest_checksum(&manifest)?);
     validate_manifest(&manifest)?;
     #[cfg(unix)]
@@ -392,11 +396,17 @@ fn publish_manifest(root: &Path, generation: tempfile::TempDir, mut manifest: Ma
     let mut temporary = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
     serde_json::to_writer(temporary.as_file_mut(), &manifest).map_err(|e| e.to_string())?;
     temporary.as_file().sync_all().map_err(|e| e.to_string())?;
-    temporary.persist(root.join("manifest.json")).map_err(|e| e.to_string())?;
-    // From this point the generation is committed; never let TempDir remove it.
+    before_replace()?;
+    // Keep the generation before publishing the pointer. Even an unwind after
+    // replacement must not delete the committed generation. A failed persist
+    // may leave an unreferenced generation, recoverable by explicit reclamation.
     let _published_path = generation.keep();
+    temporary.persist(root.join("manifest.json")).map_err(|e| e.to_string())?;
     #[cfg(unix)]
-    File::open(root).and_then(|file| file.sync_all()).map_err(|e| e.to_string())?;
+    if let Err(error) = File::open(root).and_then(|file| file.sync_all()) {
+        // The new manifest is already visible; don't report this as rollback.
+        log::warn!("Cache manifest committed, but directory sync failed: {error}");
+    }
     Ok(manifest)
 }
 
@@ -779,5 +789,23 @@ mod tests {
         let old = segment_path(&temp.path().join(first.generation), 0);
         assert!(reclaim_obsolete(temp.path(), &AtomicBool::new(true)).is_err());
         assert!(old.is_file());
+    }
+
+    #[test]
+    fn simulated_disk_full_at_manifest_commit_preserves_active_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let entries = records();
+        let first = write_records(temp.path(), &entries, 128).unwrap();
+        let before = fs::read(temp.path().join("manifest.json")).unwrap();
+        let generation = tempfile::Builder::new().prefix("gen-").tempdir_in(temp.path()).unwrap();
+        let name = generation.path().file_name().unwrap().to_str().unwrap().to_owned();
+        let segments = write_segments(generation.path(), 0, entries.iter().map(|(key, value)| (key.as_str(), value)), 128).unwrap();
+        let manifest = Manifest { version: FORMAT_VERSION, generation: name, segment_limit: 128, segments, checksum: None };
+        let result = publish_manifest_with(temp.path(), generation, manifest, || Err("simulated disk-full failure before manifest replacement".to_string()));
+        assert!(result.is_err());
+        assert_eq!(fs::read(temp.path().join("manifest.json")).unwrap(), before);
+        let active = Snapshot::open(temp.path()).unwrap().unwrap();
+        assert_eq!(active.manifest.generation, first.generation);
+        assert_eq!(active.validate_files().unwrap().len(), first.segments.len());
     }
 }
